@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: an open window could sometimes stop movement and key bindings from working.
+
 ## v0.3.1 (2026-11-27)
 - Small fixes to tooltips and the settings window: whichever window you click now comes to the front, and the settings list follows your search.
 
