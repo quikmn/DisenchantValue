@@ -50,8 +50,36 @@
 --
 -- The home (EverlookUI 19, 20): UI.Family lists every EverlookDB addon, UI.AddonState says which are installed, and
 -- UI.RegisterHomePage hands an addon's page (status line, one-click rows, one gold button) to the /edb window.
+--
+-- The title bar (EverlookUI 23): every window of ours has the same thin strip across its top (UI.TitleBar): its icon
+-- and name on the left, gear and close on the right; it drags the window. App windows and dialogs get it themselves;
+-- an addon's own windows call UI.TitleBar(frame, { title, icon, onGear }) and start their content UI.TITLEBAR_H down.
+--
+-- Scroll bars (EverlookUI 24): UI.ScrollBar(holder, { state, set, page }) is the page scroll's slim bar for anything that
+-- scrolls (a list that scrolls by rows): drag the thumb, click the track to jump a page.
+--
+-- Banners (EverlookUI 25): a 4:1 picture across the top of an addon's main page. spec.banner = "Interface\\AddOns\\
+-- <Addon>\\Media\\XBanner" on UI.App puts it at the top of the app's first page (not on a panel page) and on its /edb
+-- page; banner = on UI.RegisterHomePage does the /edb page alone. UI.SetBanner(tex, path, width, maxH) and
+-- stack:Banner(path) draw one anywhere else (an addon's own window); UI.BannerBackdrop(holder) puts one behind a
+-- page's header (title and a line of text on its left), as the /edb home does.
+--
+-- Always a way back (EverlookUI 28): Escape on a window that took another's place goes back to that one (as its back
+-- link does; UI.EscapeWindow), a dropdown list closes on Escape wherever it was opened and with its owner, a "Click
+-- again" button lets go on Escape (UI.DisarmConfirm), and a page drawn inside the /edb home has an "Overview" link
+-- back to the addon's list (view:ShowList()).
+--
+-- More ways back (EverlookUI 29): a page's own Escape steps run before its window (or the /edb home it's drawn in)
+-- closes: app:Section(..., { escape = fn(frame, app, section) -> true when it used the key }), spec.onEscape(app),
+-- app:Escape(), view:Escape(). A text box without get (a filter) clears on Escape and has an x. UI.ModePanel is the
+-- one small panel for a mode (move, test, edit): text, one button, an Escape hint. UI.Modal covers a window, or the
+-- pane it is drawn in inside /edb, for a question that must be answered first. A ButtonRow's desc may be a function.
+--
+-- Moving is our own (EverlookUI 30): UI.Movable(frame, opts) and UI.Sizable(frame, grip, opts) replace the game's
+-- StartMoving/StartSizing in every window of ours (see "Moving and resizing windows"): the window follows the mouse,
+-- is held by its top left corner and nothing else places it while it moves. "/x debug moves" prints the move log.
 local LIB_ADDON = ... -- the folder of the addon whose copy this is (its Media\ sits next to this file)
-local MAJOR, MINOR = "EverlookUI-1", 22
+local MAJOR, MINOR = "EverlookUI-1", 30
 local UI = LibStub:NewLibrary(MAJOR, MINOR)
 if not UI then return end
 UI.version = MINOR
@@ -453,9 +481,14 @@ UI.Text = Text
 local function Tooltip(frame, title, body)
 	if not body and not title then return end
 	frame:HookScript("OnEnter", function(self)
+		-- title and body may be functions (EverlookUI 29): read when the pointer comes, so they follow state
+		local t, b = title, body
+		if type(t) == "function" then local ok, r = pcall(t, self); t = ok and r or nil end
+		if type(b) == "function" then local ok, r = pcall(b, self); b = ok and r or nil end
+		if not t and not b then return end
 		GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-		if title then GameTooltip:AddLine(title, 1, 1, 1) end
-		if body then GameTooltip:AddLine(body, nil, nil, nil, true) end
+		if t then GameTooltip:AddLine(t, 1, 1, 1) end
+		if b then GameTooltip:AddLine(b, nil, nil, nil, true) end
 		GameTooltip:Show()
 	end)
 	frame:HookScript("OnLeave", function() GameTooltip:Hide() end)
@@ -514,39 +547,239 @@ local function WindowChrome(f, T)
 end
 UI.WindowChrome = WindowChrome
 
--- The close button in a window's top right corner (an X icon, lit on hover).
-local function CloseButton(f, T)
-	local close = CreateFrame("Button", nil, f)
-	close:SetSize(24, 24)
-	close:SetPoint("TOPRIGHT", -10, -10)
-	local hl = U.Round(close, 4, "BACKGROUND")
-	hl:SetAllPoints(close)
+-- A small square icon button (the title bar's gear and close): the icon muted, lit on hover, a tooltip (b.tip,
+-- b.tipBody). fallback: the text shown when the icon texture is missing.
+function UI.IconButton(parent, icon, tip, onClick, size, fallback)
+	local T = ThemeOf(parent)
+	local b = CreateFrame("Button", nil, parent)
+	b:SetSize(size or 22, size or 22)
+	local hl = U.Round(b, 4, "BACKGROUND")
+	hl:SetAllPoints(b)
 	hl:SetVertexColor(rgba(T.surfaceHi))
 	hl:Hide()
-	local icon = close:CreateTexture(nil, "ARTWORK")
-	icon:SetSize(10, 10)
-	icon:SetPoint("CENTER")
+	b.hl = hl
+	local tex = b:CreateTexture(nil, "ARTWORK")
+	local small = icon == "close"
+	tex:SetSize(small and 10 or 13, small and 10 or 13)
+	tex:SetPoint("CENTER")
+	b.icon = tex
 	local x
-	if UI.SetIcon(icon, "close") then
-		icon:SetVertexColor(rgba(T.muted))
+	if UI.SetIcon(tex, icon) then
+		tex:SetVertexColor(rgba(T.muted))
 	else
-		x = Text(close, T.fontTitle, T.muted)
+		x = Text(b, T.fontTitle, T.muted)
 		x:SetPoint("CENTER")
-		x:SetText("x")
+		x:SetText(fallback or "x")
+		b.text = x
 	end
-	close:SetScript("OnEnter", function()
+	b:SetScript("OnEnter", function(self)
 		hl:Show()
-		if x then x:SetTextColor(rgba(T.text)) else icon:SetVertexColor(rgba(T.text)) end
+		if x then x:SetTextColor(rgba(T.text)) else tex:SetVertexColor(rgba(T.text)) end
+		if self.tip then
+			GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+			GameTooltip:AddLine(self.tip, 1, 1, 1)
+			if self.tipBody then GameTooltip:AddLine(self.tipBody, nil, nil, nil, true) end
+			GameTooltip:Show()
+		end
 	end)
-	close:SetScript("OnLeave", function()
+	b:SetScript("OnLeave", function(self)
 		hl:Hide()
-		if x then x:SetTextColor(rgba(T.muted)) else icon:SetVertexColor(rgba(T.muted)) end
+		if x then x:SetTextColor(rgba(T.muted)) else tex:SetVertexColor(rgba(T.muted)) end
+		if self.tip then GameTooltip:Hide() end
 	end)
-	close:SetScript("OnClick", function() f:Hide() end)
+	b:SetScript("OnClick", function(self, ...)
+		if self.tip then GameTooltip:Hide() end
+		if onClick then onClick(self, ...) end
+	end)
+	b.tip = tip
+	return b
+end
+
+-- The close button in a window's top right corner (an X icon, lit on hover). parent: default the window (the title
+-- bar passes itself).
+local function CloseButton(f, T, parent)
+	local close = UI.IconButton(parent or f, "close", nil, function() f:Hide() end, 24)
+	if not parent then close:SetPoint("TOPRIGHT", -10, -10) end
 	f.eluiClose = close -- (EverlookUI 22) a hosted window hides it
 	return close
 end
 UI.CloseButton = CloseButton
+
+------------------------------------------------------------------------
+-- The title bar (EverlookUI 23): the same thin strip across the top of every window of ours, like a desktop window's.
+-- A shade darker than the window, the window's icon and name on the left, a gear (when the window has settings) and
+-- close on the right; dragging it moves the window (through the window's own drag scripts, so it saves its place).
+-- A window drawn inside the /edb home hides it (the home's bar is the one) and its content moves up into its place.
+--   local bar = UI.TitleBar(f, { title = "Crafting", icon = "hammer", onGear = fn, gearTip = "Settings",
+--                                onClose = fn, sub = "a muted line after the name", tip = "hover text", app = app })
+--   bar:SetTitle(text), bar:SetSub(text), bar:AddLeft(frame) (after the name), bar:AddRight(frame) (left of the gear)
+--   f.titleBar = bar; f.title = bar.title (unless f.title was set); f.eluiClose = bar.close; f.eluiGear = bar.gear
+-- The window's own content starts UI.TITLEBAR_H from its top. The back link (UI.ShowBack) sits after the name.
+-- Call it after the window's own drag scripts are set (or set them later: the bar calls whatever is there).
+------------------------------------------------------------------------
+local TITLEBAR_H = 28
+UI.TITLEBAR_H = TITLEBAR_H
+
+-- The height of a window's own title bar (0 without one): a hosted window's content moves up into its place.
+local function barHeight(f)
+	local bar = rawget(f, "titleBar")
+	return (type(bar) == "table" and bar.GetHeight) and math.floor((bar:GetHeight() or 0) + 1.5) or 0
+end
+
+local function fsWidth(fs)
+	return (fs.GetUnboundedStringWidth and fs:GetUnboundedStringWidth()) or fs:GetStringWidth() or 0
+end
+
+local TitleBar = {}
+
+function UI.TitleBar(f, opts)
+	opts = opts or {}
+	if rawget(f, "titleBar") then return rawget(f, "titleBar") end
+	local T = ThemeOf(f)
+	local bar = CreateFrame("Frame", nil, f)
+	for k, fn in pairs(TitleBar) do bar[k] = fn end
+	bar.eluiTheme = T
+	bar.window = f
+	bar:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
+	bar:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -1)
+	bar:SetHeight(TITLEBAR_H - 1)
+	bar:SetFrameLevel((f:GetFrameLevel() or 0) + 10)
+	-- a shade darker than the window, round at the top like the window; a line under it
+	bar.bg = U.Round(bar, 7, "BACKGROUND", 1, { tl = true, tr = true })
+	bar.bg:SetAllPoints(bar)
+	bar.bg:SetVertexColor(rgba(T.sidebar))
+	bar.line = U.Solid(bar, "BORDER", rgba(T.border))
+	bar.line:SetHeight(1)
+	bar.line:SetPoint("BOTTOMLEFT", 0, 0)
+	bar.line:SetPoint("BOTTOMRIGHT", 0, 0)
+	-- the window's thin accent line stays on top of it
+	if f.accentLine then
+		local a = f.accentLine
+		local accent = U.Solid(bar, "ARTWORK", rgba(T.accent))
+		accent:SetHeight(2)
+		accent:SetPoint("TOPLEFT", bar, "TOPLEFT", 7, 0)
+		accent:SetPoint("TOPRIGHT", bar, "TOPRIGHT", -7, 0)
+		a:Hide()
+		bar.accent = accent
+	end
+	UI.DragHandle(bar)
+
+	-- left: icon and name (and an optional muted line)
+	local x = 10
+	if opts.app and opts.app.MakeAppIcon then
+		bar.iconFrame = opts.app:MakeAppIcon(bar, 16)
+		bar.iconFrame:SetPoint("LEFT", bar, "LEFT", x, 0)
+		bar.icon = bar.iconFrame.texture
+		x = x + 16 + 8
+	elseif opts.icon ~= false then
+		local icon = bar:CreateTexture(nil, "ARTWORK")
+		icon:SetSize(14, 14)
+		icon:SetPoint("LEFT", bar, "LEFT", x, 0)
+		local name = opts.icon or "puzzle"
+		if UI.SetIcon(icon, name) then
+			if UI.IsIconName(name) then icon:SetVertexColor(rgba(opts.iconColor or T.accent)) end
+			x = x + 14 + 8
+		else
+			icon:Hide()
+		end
+		bar.icon = icon
+	end
+	bar.left0 = x
+	local title = Text(bar, T.font + 1, T.text)
+	title:SetWordWrap(false)
+	title:SetText(opts.title or "")
+	bar.title = title
+	local sub = Text(bar, T.fontSmall, T.muted)
+	sub:SetWordWrap(false)
+	sub:SetText(opts.sub or "")
+	bar.sub = sub
+	bar.lefts = {}
+
+	-- right: close, gear, then the window's own controls
+	bar.close = CloseButton(f, T, bar)
+	bar.close:SetSize(22, 22)
+	bar.close:SetPoint("RIGHT", bar, "RIGHT", -4, 0)
+	bar.close.tip = CLOSE or "Close"
+	if opts.onClose then bar.close:SetScript("OnClick", function() GameTooltip:Hide(); opts.onClose() end) end
+	local rightEdge = bar.close
+	if opts.onGear then
+		bar.gear = UI.IconButton(bar, "gear", opts.gearTip or "Settings", function() opts.onGear() end, 22)
+		bar.gear.tipBody = opts.gearDesc
+		bar.gear:SetPoint("RIGHT", bar.close, "LEFT", -2, 0)
+		rightEdge = bar.gear
+		f.eluiGear = bar.gear
+	end
+	bar.rightEdge = rightEdge
+	bar.rights = {}
+	if opts.tip then
+		local hover = CreateFrame("Frame", nil, bar)
+		hover:SetPoint("LEFT", bar, "LEFT", 4, 0)
+		hover:SetPoint("RIGHT", title, "RIGHT", 4, 0)
+		hover:SetHeight(TITLEBAR_H - 4)
+		Tooltip(hover, opts.title, opts.tip)
+		UI.DragHandle(hover) -- the name moves the window like the rest of the bar
+		bar.hover = hover
+	end
+	f.titleBar = bar
+	if type(rawget(f, "title")) ~= "table" then f.title = title end
+	bar:SetScript("OnSizeChanged", function(self) self:Layout() end)
+	bar:SetScript("OnShow", function(self) self:Layout() end)
+	bar:Layout()
+	return bar
+end
+
+function TitleBar.SetTitle(self, text) self.title:SetText(text or ""); self:Layout() end
+function TitleBar.SetSub(self, text) self.sub:SetText(text or ""); self:Layout() end
+function TitleBar.AddLeft(self, frame)
+	frame:SetParent(self)
+	self.lefts[#self.lefts + 1] = frame
+	self:Layout()
+	return frame
+end
+function TitleBar.AddRight(self, frame, gap)
+	frame:SetParent(self)
+	frame:ClearAllPoints()
+	local prev = self.rights[#self.rights] or self.rightEdge
+	frame:SetPoint("RIGHT", prev, "LEFT", -(gap or 4), 0)
+	self.rights[#self.rights + 1] = frame
+	self:Layout()
+	return frame
+end
+-- the name, the back link, the window's own left pieces and the muted line, one after another; never under the
+-- buttons on the right
+function TitleBar.Layout(self)
+	local title = self.title
+	title:ClearAllPoints()
+	title:SetPoint("LEFT", self, "LEFT", self.left0 or 10, 0)
+	local edge = self.rights[#self.rights] or self.rightEdge
+	local room = 10000
+	local l, el = self:GetLeft(), edge and edge:GetLeft()
+	if l and el and el - l - (self.left0 or 10) - 8 >= 40 then room = el - l - (self.left0 or 10) - 8 end
+	local tw = math.min(room, math.ceil(fsWidth(title)) + 2)
+	title:SetWidth(tw)
+	local used = tw
+	local prev, gap = title, 12
+	local back = self.back
+	if back and back:IsShown() then
+		back:ClearAllPoints()
+		back:SetPoint("LEFT", prev, "RIGHT", gap, 0)
+		prev = back
+		used = used + gap + (back:GetWidth() or 0)
+	end
+	for _, fr in ipairs(self.lefts) do
+		if fr:IsShown() then
+			fr:ClearAllPoints()
+			fr:SetPoint("LEFT", prev, "RIGHT", gap, 0)
+			prev = fr
+			used = used + gap + (fr:GetWidth() or 0)
+		end
+	end
+	self.sub:ClearAllPoints()
+	self.sub:SetPoint("LEFT", prev, "RIGHT", gap, -1)
+	local sw = math.max(1, math.min(math.ceil(fsWidth(self.sub)) + 2, room - used - gap))
+	self.sub:SetWidth(sw)
+	self.sub:SetShown(sw > 24 and (self.sub:GetText() or "") ~= "")
+end
 
 -- Escape closes `frame` through its own key handler. Not UISpecialFrames: Blizzard walks that list when
 -- Escape closes its own windows, and an entry written by an addon taints the walk (secret-value errors
@@ -592,6 +825,25 @@ function UI.TakeEscape(frame)
 	return ok
 end
 
+-- Escape with a text box focused goes to the box, not to the window: a box's own Escape first closes an open dropdown
+-- list (EverlookUI 28), the way the window's does. True when it closed one.
+local function PopupEscape()
+	if UI.IsPopupShown and UI.IsPopupShown() then UI.ClosePopup() return true end
+	return false
+end
+UI.PopupEscape = PopupEscape
+
+-- Escape on a window of ours (EverlookUI 28): a window that took another's place (it has a back link) goes back to
+-- that one, the way its back link does; a window opened on its own closes. The X always closes.
+function UI.EscapeWindow(f)
+	if type(f) ~= "table" then return end
+	if f.eluiCameFrom and not f.eluiHosted and UI.HandBack then
+		UI.HandBack(f)
+		if not f:IsShown() then return end -- (it couldn't go back: a locked window in combat; it closes)
+	end
+	f:Hide()
+end
+
 function UI.CloseOnEscape(frame)
 	escFrames[frame] = true
 	WatchCombat()
@@ -606,10 +858,13 @@ function UI.CloseOnEscape(frame)
 			if not esc and not taken and not self:GetPropagateKeyboardInput() then self:EnableKeyboard(false) end
 		end
 		if not esc then return end
-		-- an open dropdown list closes first, then frame.eluiEscape gets a go (a search clears); then the window closes
-		if UI.IsPopupShown and UI.IsPopupShown() then UI.ClosePopup() return end
+		-- an open dropdown list closes first, then a "Click again" button lets go, then frame.eluiEscape gets a go (a
+		-- search clears); then the window goes back to the one it came from, or closes
+		if PopupEscape() then return end
+		if UI.DisarmConfirm and UI.DisarmConfirm(self) then return end
+		if UI.EscapeModal and UI.EscapeModal(self) then return end
 		if self.eluiEscape and self.eluiEscape(self) then return end
-		self:Hide()
+		UI.EscapeWindow(self)
 	end)
 end
 
@@ -645,7 +900,7 @@ function Stack:PlaceAt(e, x)
 	local f = e.frame
 	f:ClearAllPoints()
 	f:SetPoint("TOPLEFT", self.parent, "TOPLEFT", x, -self.y)
-	f:SetWidth(e.kind == "heading" and (self.outer - x) or (self.width - e.indent))
+	f:SetWidth((e.kind == "heading" or e.kind == "banner") and (self.outer - x) or (self.width - e.indent))
 	f:SetHeight(e.height)
 end
 
@@ -656,6 +911,12 @@ function Stack:Flow(e)
 	if not self.cards then
 		self:PlaceAt(e, e.indent)
 		self.y = self.y + e.height + e.gap
+		return
+	end
+	if e.kind == "banner" then -- a picture across the page, outside any card
+		self:CloseCard()
+		self:PlaceAt(e, 0)
+		self.y = self.y + e.height + 12
 		return
 	end
 	if e.kind == "heading" then
@@ -752,6 +1013,93 @@ function Stack:Add(frame, height, gap, indent)
 	return frame
 end
 
+-- A banner: a 4:1 picture (a 1024x256 texture) as wide as tex is, at most maxH tall (default UI.BANNER_H). When the
+-- room is wider than 4:1 at that height, the picture is cropped top and bottom (a little more off the sky), when it is
+-- narrower, at the sides; it is never stretched. Returns the height it took.
+UI.BANNER_H = 110 -- low: the page keeps its room
+function UI.SetBanner(tex, path, width, maxH)
+	width = math.max(1, math.floor((width or 400) + 0.5))
+	local h = math.max(1, math.floor(math.min(width / 4, maxH or UI.BANNER_H) + 0.5))
+	tex:SetTexture(path)
+	tex.banner = path
+	local r = (width / h) / 4
+	if r >= 1 then
+		local f = 1 / r
+		local top = (1 - f) * 0.6
+		tex:SetTexCoord(0, 1, top, top + f)
+	else
+		local l = (1 - r) / 2
+		tex:SetTexCoord(l, l + r, 0, 1)
+	end
+	tex:SetSize(width, h)
+	return h
+end
+
+-- The page's banner as its next entry (across the whole page, outside the cards).
+function Stack:Banner(path, maxH)
+	local f = CreateFrame("Frame", nil, self.parent)
+	local tex = f:CreateTexture(nil, "ARTWORK")
+	tex:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
+	f.tex = tex
+	f.eluiKind = "banner"
+	f.eluiMeasure = function(fr, width) return UI.SetBanner(fr.tex, path, width, maxH) end
+	return self:Add(f, f.eluiMeasure(f, self.outer), 12)
+end
+
+-- A banner behind a page's header (the /edb home's pages, an addon's own home page): across the top of `parent`,
+-- with a soft dark scrim over its left side so a title and a line of text read on it. b:Set(path) shows it (nil hides
+-- it); b.height is the room it takes (0 when hidden). It follows the parent's width.
+function UI.BannerBackdrop(parent, maxH, T)
+	T = T or ThemeOf(parent)
+	local b = { height = 0, maxH = maxH or 104 }
+	local tex = parent:CreateTexture(nil, "BACKGROUND", nil, 1)
+	tex:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
+	tex:Hide()
+	local scrim = parent:CreateTexture(nil, "BACKGROUND", nil, 2)
+	scrim:SetTexture(U.WHITE or "Interface\\Buttons\\WHITE8X8")
+	scrim:SetPoint("TOPLEFT", tex, "TOPLEFT", 0, 0)
+	scrim:SetPoint("BOTTOMLEFT", tex, "BOTTOMLEFT", 0, 0)
+	local bg = T.bg
+	if scrim.SetGradient and CreateColor then
+		pcall(scrim.SetGradient, scrim, "HORIZONTAL", CreateColor(bg[1], bg[2], bg[3], 0.94), CreateColor(bg[1], bg[2], bg[3], 0))
+	elseif scrim.SetGradientAlpha then
+		pcall(scrim.SetGradientAlpha, scrim, "HORIZONTAL", bg[1], bg[2], bg[3], 0.94, bg[1], bg[2], bg[3], 0)
+	else
+		scrim:SetVertexColor(bg[1], bg[2], bg[3], 0.6)
+	end
+	scrim:Hide()
+	-- a lighter one from the right edge, under the header's links (Settings, Unlock to move)
+	local rscrim = parent:CreateTexture(nil, "BACKGROUND", nil, 2)
+	rscrim:SetTexture(U.WHITE or "Interface\Buttons\WHITE8X8")
+	rscrim:SetPoint("TOPRIGHT", tex, "TOPRIGHT", 0, 0)
+	rscrim:SetHeight(40)
+	if rscrim.SetGradient and CreateColor then
+		pcall(rscrim.SetGradient, rscrim, "HORIZONTAL", CreateColor(bg[1], bg[2], bg[3], 0), CreateColor(bg[1], bg[2], bg[3], 0.8))
+	elseif rscrim.SetGradientAlpha then
+		pcall(rscrim.SetGradientAlpha, rscrim, "HORIZONTAL", bg[1], bg[2], bg[3], 0, bg[1], bg[2], bg[3], 0.8)
+	else
+		rscrim:SetVertexColor(bg[1], bg[2], bg[3], 0.5)
+	end
+	rscrim:Hide()
+	b.tex, b.scrim, b.rscrim = tex, scrim, rscrim
+	local function size()
+		if not b.path then return end
+		local w = parent:GetWidth() or 0
+		if w < 2 then w = 600 end
+		b.height = UI.SetBanner(tex, b.path, w, b.maxH)
+		scrim:SetWidth(math.floor(w * 0.66))
+		rscrim:SetWidth(math.floor(w * 0.45))
+	end
+	parent:HookScript("OnSizeChanged", size)
+	function b:Set(path)
+		self.path = path
+		if path then size(); tex:Show(); scrim:Show(); rscrim:Show()
+		else self.height = 0; tex:Hide(); scrim:Hide(); rscrim:Hide() end
+		return self.height
+	end
+	return b
+end
+
 function Stack:Space(px)
 	px = px or self.T.pad
 	local e = { space = px }
@@ -783,7 +1131,7 @@ function Stack:SetWidth(width)
 	for _, e in ipairs(self.entries) do
 		local f = e.frame
 		if f and e.height > 0 and rawget(f, "eluiMeasure") then
-			e.height = f.eluiMeasure(f, (e.kind == "heading" and self.outer or self.width) - e.indent)
+			e.height = f.eluiMeasure(f, ((e.kind == "heading" or e.kind == "banner") and self.outer or self.width) - e.indent)
 		end
 	end
 	self:Relayout()
@@ -1017,18 +1365,41 @@ end
 
 -- For something that can't be undone: the first click asks, a second click within 4 seconds does it.
 -- A narrow button (a list row's) asks "Click again", which fits where "Click again to confirm" would not.
+-- Escape lets go of it too (EverlookUI 28): UI.DisarmConfirm(window) -> true when a button in `window` (default:
+-- anywhere on screen) was waiting for its second click.
+local armedConfirm, armedButton
+function UI.DisarmConfirm(within)
+	local fn, b = armedConfirm, armedButton
+	if not (fn and b) then return false end
+	if not (b.IsVisible and b:IsVisible()) then return false end
+	if within then
+		local p, n, inside = b, 0, false
+		while p and n < 40 do
+			if p == within then inside = true break end
+			p, n = p.GetParent and p:GetParent(), n + 1
+		end
+		if not inside then return false end
+	end
+	return fn()
+end
+
 function UI.ConfirmButton(parent, label, onConfirm, width, style)
 	local b
 	local armed, before = nil, nil -- armed: a token for the 4-second timer; before: the label to put back
 	local ask = (width or 120) < 150 and "Click again" or "Click again to confirm"
-	local function disarm()
-		if armed then armed = nil; b:SetText(before or label) end
+	local disarm
+	disarm = function()
+		if armedConfirm == disarm then armedConfirm, armedButton = nil, nil end
+		if armed then armed = nil; b:SetText(before or label) return true end
+		return false
 	end
 	b = UI.Button(parent, label, function(self, ...)
 		if not armed then
 			before = self:GetText()
 			local token = {}
 			armed = token
+			if armedConfirm and armedConfirm ~= disarm then armedConfirm() end -- one at a time
+			armedConfirm, armedButton = disarm, self
 			self:SetText(ask)
 			C_Timer.After(4, function() if armed == token then disarm() end end)
 			return
@@ -1052,7 +1423,8 @@ function UI.ButtonRow(stack, buttons)
 		b:SetPoint("LEFT", x, 0)
 		x = x + (d.width or 140) + 8
 		f.buttons[i] = b
-		if d.desc then Tooltip(b, d.label, d.desc) end
+		-- desc (and the tooltip's title, the button's label now) may follow state: desc = function() ... end
+		if d.desc then Tooltip(b, function(self) return self:GetText() or d.label end, d.desc) end
 	end
 	if buttons.refresh then
 		function f:Refresh() buttons.refresh(f) end
@@ -1062,7 +1434,7 @@ function UI.ButtonRow(stack, buttons)
 		local function addKeys(k) for _, w in ipairs(type(k) == "table" and k or { k }) do keys[#keys + 1] = w end end
 		for _, d in ipairs(buttons) do
 			if type(d.label) == "string" then labels[#labels + 1] = d.label end
-			if d.desc then descs[#descs + 1] = d.desc end
+			if type(d.desc) == "string" then descs[#descs + 1] = d.desc end
 			addKeys(d.keywords)
 		end
 		addKeys(buttons.keywords)
@@ -1222,7 +1594,7 @@ function UI.Slider(stack, opt)
 		self:ClearFocus()
 		f:Refresh()
 	end)
-	box:SetScript("OnEscapePressed", function(self) self:ClearFocus(); f:Refresh() end)
+	box:SetScript("OnEscapePressed", function(self) if PopupEscape() then return end self:ClearFocus(); f:Refresh() end)
 	box:SetScript("OnEditFocusGained", function(self) self.border:SetColor(rgba(T.accent)) end)
 	box:SetScript("OnEditFocusLost", function(self) self.border:SetColor(rgba(T.border)) end)
 	Tooltip(f, opt.label, cut and opt.desc or nil)
@@ -1243,6 +1615,7 @@ local function ClosePopup()
 end
 UI.ClosePopup = ClosePopup
 function UI.IsPopupShown() return popup ~= nil and popup:IsShown() end
+function UI.PopupFrames() return popup, catcher end -- (for tests and a window manager)
 
 -- items = { { value, text, icon?, title? }, ... }. A title row can't be clicked.
 -- opts.width overrides the owner's width; opts.atCursor opens it at the mouse.
@@ -1254,7 +1627,25 @@ local function OpenPopup(owner, items, current, onPick, opts)
 		catcher:SetAllPoints(UIParent)
 		catcher:SetFrameStrata("FULLSCREEN_DIALOG")
 		catcher:SetScript("OnClick", ClosePopup)
+		-- Escape closes the list wherever it was opened from (EverlookUI 28: a menu at the pointer, a frame that takes no
+		-- keys); every other key reaches the game. Out of combat only, like a window's Escape.
+		escFrames[catcher] = true
+		WatchCombat()
+		catcher:SetScript("OnShow", function(self) UI.TakeEscape(self) end)
+		catcher:SetScript("OnKeyDown", function(self, key)
+			local esc = key == "ESCAPE"
+			if not (InCombatLockdown and InCombatLockdown()) then
+				pcall(self.SetPropagateKeyboardInput, self, not esc)
+				if not esc and not self:GetPropagateKeyboardInput() then self:EnableKeyboard(false) end
+			end
+			if esc then ClosePopup() end
+		end)
 		popup = CreateFrame("Frame", nil, UIParent)
+		-- its owner went away (its window closed, its page changed): the list goes with it
+		popup:SetScript("OnUpdate", function(self)
+			local o = self.owner
+			if o and o.IsVisible and not o:IsVisible() then ClosePopup() end
+		end)
 		popup:SetFrameStrata("FULLSCREEN_DIALOG")
 		popup:SetFrameLevel(catcher:GetFrameLevel() + 10)
 		popup:SetClampedToScreen(true)
@@ -1311,6 +1702,7 @@ local function OpenPopup(owner, items, current, onPick, opts)
 	else
 		popup:SetPoint("TOPLEFT", owner, "BOTTOMLEFT", 0, -2)
 	end
+	popup.owner = (not opts.atCursor) and owner or nil -- a menu at the pointer may outlive what was clicked (a bar that hides)
 	catcher:Show()
 	popup:Show()
 end
@@ -1454,7 +1846,7 @@ function UI.EditBox(parent, width, height)
 	box.bg, box.border = U.RoundBox(box, 4, T.surface, T.border)
 	box:SetScript("OnEditFocusGained", function(self) self.border:SetColor(rgba(T.accent)) end)
 	box:SetScript("OnEditFocusLost", function(self) self.border:SetColor(rgba(T.border)) end)
-	box:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+	box:SetScript("OnEscapePressed", function(self) if PopupEscape() then return end self:ClearFocus() end)
 	return box
 end
 
@@ -1502,9 +1894,45 @@ function UI.Input(stack, opt)
 		if opt.onEnter then opt.onEnter(self:GetText(), self) end
 		self:ClearFocus()
 	end)
+	if not opt.get and opt.clear ~= false then
+		-- a box that isn't bound (a filter, a search): Escape clears it (EverlookUI 29), the list it filters comes back;
+		-- an empty box lets go. An x at its right end does the same while there is text. opt.clear = false: neither.
+		local function clearText()
+			if (box:GetText() or "") == "" then return false end
+			box:SetText("")
+			updateHint()
+			if opt.onChange then opt.onChange("") end
+			return true
+		end
+		f.Clear = clearText
+		box:SetScript("OnEscapePressed", function(self)
+			if PopupEscape() then return end
+			if not clearText() then self:ClearFocus() end
+		end)
+		if opt.onChange then
+			box:SetTextInsets(8, 24, 0, 0)
+			local x = CreateFrame("Button", nil, box)
+			x:SetSize(22, 22)
+			x:SetPoint("RIGHT", -2, 0)
+			local xt = Text(x, T.font, T.muted)
+			xt:SetPoint("CENTER")
+			xt:SetText("x")
+			x:SetScript("OnEnter", function() xt:SetTextColor(rgba(T.text)) end)
+			x:SetScript("OnLeave", function() xt:SetTextColor(rgba(T.muted)) end)
+			x:SetScript("OnClick", function() clearText() end)
+			Tooltip(x, "Clear", "Escape does the same.")
+			x:Hide()
+			f.clearButton = x
+			box:HookScript("OnTextChanged", function(self) x:SetShown((self:GetText() or "") ~= "") end)
+		end
+	end
 	if opt.get then
 		-- Escape throws away what was typed (leaving the box would otherwise save it)
-		box:SetScript("OnEscapePressed", function(self) self:SetText(opt.get() or ""); self:ClearFocus() end)
+		box:SetScript("OnEscapePressed", function(self)
+			if PopupEscape() then return end
+			self:SetText(opt.get() or "")
+			self:ClearFocus()
+		end)
 	end
 	if opt.button then
 		local b = UI.Button(f, opt.button.label, function() opt.button.onClick(box:GetText(), box) end, bw, opt.button.style)
@@ -1756,12 +2184,13 @@ local function OuterScroll(frame)
 	end
 end
 
--- A scroll bar for `scroll` (a ScrollFrame showing `child`), parented to `holder`; the caller anchors it.
--- Drag the thumb with the left mouse button, or click the track above or below it to jump a page.
--- Offsets are whole pixels, so text never lands between pixels and blurs. The wheel scrolls by `step`.
--- With `onlyWhile` given, the wheel scrolls this area only while onlyWhile() is true (a text area you
--- are typing in) and otherwise scrolls the page around it, as it also does once this area is at its end.
-local function AttachScrollBar(scroll, child, holder, step, onlyWhile)
+-- A slim scroll bar for anything that scrolls (EverlookUI 24): a ScrollFrame (AttachScrollBar below) or a list that
+-- scrolls by rows. opts.state() -> position, max, share (the part of the content in view, 0 to 1); opts.set(position)
+-- scrolls there; opts.page() -> how far a click on the track jumps. bar:Update() redraws it; it hides itself while
+-- nothing scrolls. Drag the thumb with the left mouse button, or click the track above or below it to jump a page.
+-- The caller anchors it (UI.SCROLLBAR_W wide) and calls Update when the content or the position changes.
+UI.SCROLLBAR_W = BAR_W
+function UI.ScrollBar(holder, opts)
 	local T = ThemeOf(holder)
 	local track = CreateFrame("Frame", nil, holder)
 	track:SetWidth(BAR_W)
@@ -1778,32 +2207,19 @@ local function AttachScrollBar(scroll, child, holder, step, onlyWhile)
 	thumbTex:SetPoint("BOTTOM", thumb, "BOTTOM", 0, 0)
 	thumbTex:SetWidth(6)
 	thumbTex:SetVertexColor(T.muted[1], T.muted[2], T.muted[3], 0.55)
+	track.thumb = thumb
 	track:Hide()
 
-	local function maxScroll()
-		return math.max(0, math.floor(child:GetHeight() - scroll:GetHeight() + 0.5))
-	end
-	local function update()
-		local viewH, contentH, m = scroll:GetHeight(), child:GetHeight(), maxScroll()
-		if scroll:GetVerticalScroll() > m then scroll:SetVerticalScroll(m) end
-		if m <= 0 or not scroll:IsShown() then track:Hide() return end
-		local trackH = track:GetHeight()
-		local h = math.min(trackH, math.max(30, trackH * viewH / contentH))
+	function track:Update()
+		local pos, m, share = opts.state()
+		pos, m = tonumber(pos) or 0, tonumber(m) or 0
+		if m <= 0 then self:Hide() return end
+		local trackH = self:GetHeight() or 0
+		local h = math.min(trackH, math.max(30, trackH * math.min(1, tonumber(share) or 1)))
 		thumb:SetHeight(h)
 		thumb:ClearAllPoints()
-		thumb:SetPoint("TOP", track, "TOP", 0, -(trackH - h) * scroll:GetVerticalScroll() / m)
-		track:Show()
-	end
-	local function setScroll(v)
-		ClosePopup() -- an open dropdown list would be left behind
-		scroll:SetVerticalScroll(math.min(maxScroll(), math.max(0, math.floor(v + 0.5))))
-		update()
-	end
-	-- Scrolls by `delta` pixels; false when it was already at that end.
-	function scroll:ScrollBy(delta)
-		local before = self:GetVerticalScroll()
-		setScroll(before + delta)
-		return self:GetVerticalScroll() ~= before
+		thumb:SetPoint("TOP", self, "TOP", 0, -(trackH - h) * math.max(0, math.min(1, pos / m)))
+		self:Show()
 	end
 
 	local function hover(on) thumbTex:SetVertexColor(T.muted[1], T.muted[2], T.muted[3], on and 0.85 or 0.55) end
@@ -1817,7 +2233,7 @@ local function AttachScrollBar(scroll, child, holder, step, onlyWhile)
 	thumb:SetScript("OnMouseDown", function(self, button)
 		if button ~= "LeftButton" then return end
 		local _, y = GetCursorPosition()
-		self.dragging = { y = y / self:GetEffectiveScale(), start = scroll:GetVerticalScroll() }
+		self.dragging = { y = y / self:GetEffectiveScale(), start = (opts.state()) or 0 }
 		hover(true)
 	end)
 	thumb:SetScript("OnMouseUp", stopDrag)
@@ -1828,17 +2244,56 @@ local function AttachScrollBar(scroll, child, holder, step, onlyWhile)
 		if not IsMouseButtonDown("LeftButton") then stopDrag(self) return end
 		local _, y = GetCursorPosition()
 		y = y / self:GetEffectiveScale()
-		local room = track:GetHeight() - self:GetHeight()
-		if room > 0 then setScroll(d.start + (d.y - y) * maxScroll() / room) end
+		local room = (track:GetHeight() or 0) - (self:GetHeight() or 0)
+		local _, m = opts.state()
+		if room > 0 and (tonumber(m) or 0) > 0 then opts.set(d.start + (d.y - y) * m / room) end
 	end)
 	track:EnableMouse(true)
 	track:SetScript("OnMouseDown", function(self, button)
 		if button ~= "LeftButton" then return end
 		local _, y = GetCursorPosition()
 		y = y / self:GetEffectiveScale()
-		local page = math.max(step, scroll:GetHeight() - 40)
-		setScroll(scroll:GetVerticalScroll() + (y < thumb:GetBottom() and page or -page))
+		local pos = opts.state() or 0
+		local page = opts.page and opts.page() or 1
+		opts.set(pos + (y < (thumb:GetBottom() or 0) and page or -page))
 	end)
+	return track
+end
+
+-- A scroll bar for `scroll` (a ScrollFrame showing `child`), parented to `holder`; the caller anchors it.
+-- Drag the thumb with the left mouse button, or click the track above or below it to jump a page.
+-- Offsets are whole pixels, so text never lands between pixels and blurs. The wheel scrolls by `step`.
+-- With `onlyWhile` given, the wheel scrolls this area only while onlyWhile() is true (a text area you
+-- are typing in) and otherwise scrolls the page around it, as it also does once this area is at its end.
+local function AttachScrollBar(scroll, child, holder, step, onlyWhile)
+	local track
+	local function maxScroll()
+		return math.max(0, math.floor((child:GetHeight() or 0) - (scroll:GetHeight() or 0) + 0.5))
+	end
+	local function update()
+		local m = maxScroll()
+		if scroll:GetVerticalScroll() > m then scroll:SetVerticalScroll(m) end
+		if m <= 0 or not scroll:IsShown() then track:Hide() return end
+		track:Update()
+	end
+	local function setScroll(v)
+		ClosePopup() -- an open dropdown list would be left behind
+		scroll:SetVerticalScroll(math.min(maxScroll(), math.max(0, math.floor(v + 0.5))))
+		update()
+	end
+	track = UI.ScrollBar(holder, {
+		state = function()
+			return scroll:GetVerticalScroll(), maxScroll(), (scroll:GetHeight() or 0) / math.max(1, child:GetHeight() or 1)
+		end,
+		set = setScroll,
+		page = function() return math.max(step, (scroll:GetHeight() or 0) - 40) end,
+	})
+	-- Scrolls by `delta` pixels; false when it was already at that end.
+	function scroll:ScrollBy(delta)
+		local before = self:GetVerticalScroll()
+		setScroll(before + delta)
+		return self:GetVerticalScroll() ~= before
+	end
 
 	scroll:EnableMouseWheel(true)
 	scroll:SetScript("OnMouseWheel", function(self, delta)
@@ -1930,7 +2385,6 @@ function UI.LinkWindow(name, T, intro, url)
 	f:SetPoint("TOP", 0, -160)
 	f:SetFrameStrata("DIALOG")
 	f:SetToplevel(true)
-	f:SetClampedToScreen(true)
 	f:EnableMouse(true)
 	f:Hide()
 	WindowChrome(f, T)
@@ -2924,6 +3378,14 @@ UI.Verbs = {
 	reset = function(app, rest) return app:HandleReset(rest) end,
 	status = function(app) app:PrintStatus() return "status" end,
 	version = function(app) app:Print(app:Version()) return "version" end,
+	-- "/x debug moves [clear]": what tried to place a window while it was dragged, or right after (the move log)
+	debug = function(app, rest)
+		local what, more = tostring(rest or ""):match("^(%S+)%s*(.*)$")
+		what = what and what:lower()
+		if what ~= "moves" and what ~= "move" then return nil end
+		UI.PrintMoveLog(function(line) app:Print(line) end, more)
+		return "debug"
+	end,
 	search = function(app, rest) app:OpenSearch(rest) return "search" end,
 	find = function(app, rest) app:OpenSearch(rest) return "search" end,
 	feedback = function(app)
@@ -2996,6 +3458,7 @@ function App:Section(id, title, build, opts)
 	local s = { id = id, title = title, build = build }
 	if type(opts) == "table" then
 		s.group, s.panel, s.show, s.hide = opts.group, opts.panel and true or nil, opts.show, opts.hide
+		s.escape = opts.escape -- (EverlookUI 29) fn(frame, app, section) -> true when the page used Escape itself
 	end
 	self.sections[id] = s
 	self.order[#self.order + 1] = id
@@ -3109,6 +3572,8 @@ function App:BuildSection(id)
 	s.stack = UI.Stack(s.scroll.child, width, self.T, { cards = true })
 	s.stack.app, s.stack.section = self, id
 	self.searchBySection[id] = {}
+	-- the app's banner tops its first page in its own window (in the /edb home, the home's page shows it instead)
+	if self.spec.banner and id == self:NavOrder()[1] then s.stack:Banner(self.spec.banner) end
 	s.build(s.stack, self, s)
 	s.scroll.UpdateBar()
 	s.searchFailed = nil
@@ -3398,7 +3863,7 @@ function App:CreateSearch(f, width, parent)
 	local function update()
 		local empty = (box:GetText() or "") == ""
 		hint:SetShown(empty)
-		keyHint:SetShown(empty and not box:HasFocus())
+		keyHint:SetShown(empty and not box:HasFocus() and (box:GetWidth() or 0) >= 180) -- a narrow box: the hint alone
 		clear:SetShown(not empty)
 	end
 	box.UpdateHint = update
@@ -3418,9 +3883,10 @@ function App:CreateSearch(f, width, parent)
 	box:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
 	-- Escape clears the search; Escape in an empty box closes the window
 	box:SetScript("OnEscapePressed", function(self)
+		if PopupEscape() then return end
 		local had = (self:GetText() or "") ~= "" or app.searching
 		self:ClearFocus()
-		if had then app:StopSearch() else app:Close() end
+		if had then app:StopSearch() else UI.EscapeWindow(f) end
 	end)
 	update()
 	f.searchBox = box
@@ -3509,6 +3975,7 @@ local function RestorePosition(app, f)
 		-- a width saved before EverlookUI 22 counted the old, wider sidebar: the window keeps its page width, not more
 		if (tonumber(p[7]) or 0) < 22 and w and app.sideW then w = w - (SIDEBAR_W - app.sideW) end
 		if w and h then f:SetSize(math.max(app.minW or w, w), math.max(MIN_H, h)) end
+		UI.HoldTopLeft(f) -- (EverlookUI 30) a place the game's mover saved by another corner
 	else
 		f:SetPoint("CENTER")
 	end
@@ -3678,23 +4145,22 @@ function App:CreateWindow()
 	f:SetSize(W, H)
 	f:SetFrameStrata("DIALOG")
 	f:SetToplevel(true)
-	f:SetClampedToScreen(true)
-	f:EnableMouse(true)
-	f:SetMovable(true)
 	f:SetResizable(true)
 	if f.SetResizeBounds then f:SetResizeBounds(W, MIN_H) elseif f.SetMinResize then f:SetMinResize(W, MIN_H) end
-	f:RegisterForDrag("LeftButton")
-	f:SetScript("OnDragStart", function(self) self:StartMoving() end)
-	f:SetScript("OnDragStop", function(self)
-		self:StopMovingOrSizing()
-		SavePosition(app, self)
-	end)
+	-- moving and resizing are our own (EverlookUI 30): the window never jumps or snaps
+	UI.Movable(f, { onMoved = function(self) SavePosition(app, self) end,
+		context = function() return "page " .. tostring(app.current) end })
 	f:Hide()
 	self.window = f
 	RestorePosition(self, f)
 	UI.RegisterWindow(f, { app = self })
 	W = math.floor((f:GetWidth() or W) + 0.5) -- a size the player gave it last time
 	WindowChrome(f, T)
+	-- the title bar (EverlookUI 23): the addon's icon and name, close; the tagline when you point at the name
+	local bar = UI.TitleBar(f, { app = self, title = self.name, tip = spec.tagline, sub = sidebar and spec.subtitle or nil })
+	f.appIcon, f.logo = bar.iconFrame, bar.title
+	f.tagline = spec.tagline
+	f.nameHandle = bar.hover
 
 	-- the page area (its top is set below, under the header); the search results live in it too
 	local CL, top = sidebar and (SIDE + 1 + 20) or 16, HEADER_H
@@ -3704,10 +4170,10 @@ function App:CreateWindow()
 	local tools = {}
 	if sidebar then
 		local side = CreateFrame("Frame", nil, f)
-		side:SetPoint("TOPLEFT", 1, -1)
+		side:SetPoint("TOPLEFT", 1, -TITLEBAR_H)
 		side:SetPoint("BOTTOMLEFT", 1, 1)
 		side:SetWidth(SIDE)
-		local sbg = U.Round(side, 7, "BACKGROUND", 2, { tl = true, bl = true })
+		local sbg = U.Round(side, 7, "BACKGROUND", 2, { bl = true })
 		sbg:SetAllPoints(side)
 		sbg:SetVertexColor(rgba(T.sidebar))
 		local sideLine = U.Solid(side, "BORDER", rgba(T.border))
@@ -3716,60 +4182,24 @@ function App:CreateWindow()
 		sideLine:SetPoint("BOTTOMRIGHT")
 		f.sidebar = side
 
-		-- the addon: icon, name (shrinks until its longest word fits, may take two lines), subtitle
-		local icon = self:MakeAppIcon(side, 24)
-		icon:SetPoint("TOPLEFT", 12, -18)
-		f.appIcon = icon
-		local room = SIDE - 44 - 8
-		local logo = Text(side, T.fontTitle + 1, T.text)
-		logo:SetPoint("TOPLEFT", 44, -17)
-		logo:SetWidth(room)
-		local font, size, flags = logo:GetFont()
-		if font and size then
-			local widest = 0
-			for word in tostring(self.name):gmatch("%S+") do
-				logo:SetText(word)
-				widest = math.max(widest, StringWidth(logo))
-			end
-			if widest > room then logo:SetFont(font, math.max(11, math.floor(size * room / widest)), flags) end
-		end
-		logo:SetText(self.name)
-		f.logo = logo
-		local sub = Text(side, T.fontSmall, T.muted)
-		sub:SetPoint("TOPLEFT", logo, "BOTTOMLEFT", 0, -3)
-		sub:SetWidth(room)
-		sub:SetWordWrap(false)
-		sub:SetText(spec.subtitle or "Settings")
-		f.subtitle = sub
-		f.tagline = spec.tagline
-		if spec.tagline then
-			local hover = CreateFrame("Frame", nil, side)
-			hover:SetPoint("TOPLEFT", 8, -10)
-			hover:SetPoint("RIGHT", -8, 0)
-			hover:SetHeight(48)
-			Tooltip(hover, self.name, spec.tagline)
-			UI.DragHandle(hover) -- the name block moves the window like the rest of its empty space
-			f.nameHandle = hover
-		end
-		local headBottom = math.max(18 + 24, 17 + math.ceil(logo:GetStringHeight() or 16) + 3 + 12)
-
-		-- the search box under it, or top centre over the page (spec.searchTop)
+		-- the search box at the top of the sidebar, or in the title bar over the page (spec.searchTop)
 		local navTop
 		if spec.searchTop then
-			local topBar = CreateFrame("Frame", nil, f)
-			topBar:SetPoint("TOPLEFT", f, "TOPLEFT", SIDE + 1, 0)
-			topBar:SetPoint("TOPRIGHT", f, "TOPRIGHT", 0, 0)
-			topBar:SetHeight(TOPBAR_H)
+			local topBar = CreateFrame("Frame", nil, bar)
+			topBar:SetPoint("TOPLEFT", bar, "TOPLEFT", SIDE, 0)
+			topBar:SetPoint("BOTTOMRIGHT", bar, "BOTTOMRIGHT", -56, 0)
+			UI.DragHandle(topBar)
 			local box = self:CreateSearch(f, TOPSEARCH_W, topBar)
-			box:SetPoint("TOP", topBar, "TOP", 0, -14)
+			box:SetHeight(22)
+			box:SetPoint("CENTER", topBar, "CENTER", 28, 0)
 			f.topBar = topBar
-			f.headerOffset = TOPBAR_H
-			navTop = headBottom + 18
+			navTop = 12
 		else
 			local box = self:CreateSearch(f, SIDE - 24, side)
-			box:SetPoint("TOPLEFT", f, "TOPLEFT", 13, -(headBottom + 14))
-			navTop = headBottom + 14 + 26 + 14
+			box:SetPoint("TOPLEFT", side, "TOPLEFT", 12, -12)
+			navTop = 12 + 26 + 12
 		end
+		f.headerOffset = TITLEBAR_H - 10
 
 		-- the pages, group by group; a titled group under a small heading (EverlookUI 13). They sit in a scroll area
 		-- between the search and the tools (EverlookUI 17), so a long list scrolls instead of making the window tall.
@@ -3859,7 +4289,7 @@ function App:CreateWindow()
 		navScroll:SetScript("OnShow", navUpdate)
 		f.navUpdate = navUpdate
 		-- never so short that fewer than about four pages show
-		local need = math.ceil(navTop + 4 * 32 + 30 + #tools * 26 + 18)
+		local need = math.ceil(TITLEBAR_H + navTop + 4 * 32 + 30 + #tools * 26 + 18)
 		if need > MIN_H then
 			if f.SetResizeBounds then f:SetResizeBounds(W, need) elseif f.SetMinResize then f:SetMinResize(W, need) end
 		end
@@ -3873,27 +4303,15 @@ function App:CreateWindow()
 		f.pageDesc:SetPoint("TOPLEFT", f.pageTitle, "BOTTOMLEFT", 0, -6)
 		top = HEADER_H + (f.headerOffset or 0)
 	else
-		-- one page: icon, name and "v1.0 · /cmd" in a title row, the search box on its right, the tagline under it
-		local icon = self:MakeAppIcon(f, 28)
-		icon:SetPoint("TOPLEFT", 16, -16)
-		f.appIcon = icon
+		-- one page: "v1.0 · /cmd" after the name in the title bar, the search box at its right end, the tagline under it
 		local boxW = 200
-		local title = Text(f, T.fontTitle + 2, T.text)
-		title:SetPoint("TOPLEFT", 54, -16)
-		title:SetWordWrap(false)
-		title:SetText(self.name)
-		f.logo = title
-		local meta = Text(f, T.fontSmall, T.muted)
-		meta:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -3)
-		meta:SetWordWrap(false)
-		meta:SetText(self:VersionLine())
+		local meta = bar.sub
+		bar:SetSub(self:VersionLine())
 		f.versionText = meta
-		local nameRoom = W - 54 - 44 - boxW - 16
-		title:SetWidth(math.min(nameRoom, math.ceil(StringWidth(title)) + 2))
-		local box = self:CreateSearch(f, boxW)
-		box:SetPoint("TOPRIGHT", f, "TOPRIGHT", -44, -15)
-		top = 58
-		f.tagline = spec.tagline
+		local box = self:CreateSearch(f, boxW, bar)
+		box:SetHeight(22)
+		bar:AddRight(box, 8)
+		top = TITLEBAR_H + 10
 		if spec.tagline then
 			local tag = Text(f, T.fontSmall + 1, T.muted)
 			tag:SetPoint("TOPLEFT", 16, -top)
@@ -3901,23 +4319,25 @@ function App:CreateWindow()
 			tag:SetText(spec.tagline)
 			f.taglineText = tag
 			top = top + math.ceil(tag:GetStringHeight() or 12) + 10
+			local line = U.Solid(f, "ARTWORK", rgba(T.divider))
+			line:SetHeight(1)
+			line:SetPoint("TOPLEFT", 1, -top)
+			line:SetPoint("TOPRIGHT", -1, -top)
+			top = top + 14
+		else
+			top = TITLEBAR_H + 12 -- the title bar's line is the line over the page
 		end
-		local line = U.Solid(f, "ARTWORK", rgba(T.divider))
-		line:SetHeight(1)
-		line:SetPoint("TOPLEFT", 1, -top)
-		line:SetPoint("TOPRIGHT", -1, -top)
-		top = top + 14
 	end
 	f.contentLeft, f.headerTop = CL, top
 
-	f.close = CloseButton(f, T)
+	f.close = bar.close
 
 	content:SetPoint("TOPLEFT", CL, -top)
 	content:SetPoint("BOTTOMRIGHT", -16, FOOTER_H + 8)
 
 	-- the area of a panel page (EverlookUI 13): everything right of the sidebar under the top bar
 	local panelArea = CreateFrame("Frame", nil, f)
-	panelArea:SetPoint("TOPLEFT", f, "TOPLEFT", sidebar and (SIDE + 1) or 1, -(f.headerOffset or (sidebar and 0 or top)))
+	panelArea:SetPoint("TOPLEFT", f, "TOPLEFT", sidebar and (SIDE + 1) or 1, -(sidebar and TITLEBAR_H or top))
 	panelArea:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -1, 1)
 	panelArea:Hide()
 	f.panelArea = panelArea
@@ -3972,16 +4392,18 @@ function App:CreateWindow()
 			d:SetPoint("BOTTOMRIGHT", -(2 + j * 4), 2 + (i - j) * 4)
 		end
 	end
-	grip:SetScript("OnMouseDown", function(_, button) if button == "LeftButton" then f:StartSizing("BOTTOMRIGHT") end end)
-	grip:SetScript("OnMouseUp", function()
-		f:StopMovingOrSizing()
-		SavePosition(app, f)
-	end)
+	UI.Sizable(f, grip, { onSized = function(self) SavePosition(app, self) end, minW = W, minH = MIN_H })
 	f.resizeGrip = grip
 	grip:SetFrameLevel((f:GetFrameLevel() or 1) + 60) -- above a panel page's own frames
 	f:SetScript("OnSizeChanged", function(_, w) app:OnWindowSized(w) end)
 
 	-- Ctrl+Z is Undo (Ctrl+F, set by CreateSearch, focuses the search box)
+	-- Escape: a search clears first (CreateSearch), then the page's own steps (App:Escape); then the window closes
+	local searchEscape = f.eluiEscape
+	f.eluiEscape = function(self)
+		if searchEscape and searchEscape(self) then return true end
+		return app:Escape()
+	end
 	local searchKey = f.eluiKey
 	f.eluiKey = function(self, key)
 		if key == "Z" and IsControlKeyDown() then app:Undo() return true end
@@ -4028,6 +4450,7 @@ function App:CreateWindow()
 	f.eluiClicks = clicks
 
 	f:SetScript("OnShow", function()
+		UI.SettleWindow(f)
 		f:SetFrameStrata("DIALOG") -- opens in front
 		clicks:RegisterEvent("GLOBAL_MOUSE_DOWN")
 		app.history = nil
@@ -4190,11 +4613,11 @@ function App:UpdatePageHeader()
 		end
 		pw, ph = def.frame:GetWidth() or 0, def.frame:GetHeight() or 0
 		def.frame:ClearAllPoints()
-		def.frame:SetPoint("TOPRIGHT", f, "TOPRIGHT", -44, -(14 + (f.headerOffset or 0)))
+		def.frame:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -(20 + (f.headerOffset or 0)))
 		def.frame:Show()
 		self:RefreshPreview()
 	end
-	local textW = f.contentWidth - (def and (pw + 44 - 16 + 12) or 32)
+	local textW = f.contentWidth - (def and (pw + 12) or 32)
 	f.pageTitle:SetWidth(math.max(120, textW))
 	f.pageDesc:SetWidth(math.max(120, textW))
 	f.pageTitle:SetText(s and s.title or "")
@@ -4202,7 +4625,9 @@ function App:UpdatePageHeader()
 	f.pageDesc:SetShown(s ~= nil and s.desc ~= nil and s.desc ~= "")
 	local off = f.headerOffset or 0
 	local textH = off + 20 + 22 + ((s and s.desc and s.desc ~= "") and (6 + math.ceil(f.pageDesc:GetStringHeight() or 12)) or 0) + 14
-	local top = math.max(HEADER_H + off, textH, ph > 0 and (off + 14 + ph + 14) or 0)
+	-- a page without a description takes only the room its title needs (EverlookUI 23)
+	local hasDesc = s and s.desc and s.desc ~= ""
+	local top = math.max(hasDesc and (HEADER_H + off) or 0, textH, ph > 0 and (off + 20 + ph + 12) or 0)
 	if top ~= f.headerTop then
 		f.headerTop = top
 		f.content:ClearAllPoints()
@@ -4417,6 +4842,24 @@ end
 
 function App:Close()
 	if self.window then self.window:Hide() end
+end
+
+-- Escape, before the window (or the home the page is drawn in) closes (EverlookUI 29): the page shown gets a go
+-- (its section's escape: a picker closes, a filter clears, an edit is cancelled), then spec.onEscape(app). True when
+-- one of them used the key.
+function App:Escape()
+	local s = self.current and self.sections[self.current]
+	if s and type(s.escape) == "function" and not self.searching then
+		local ok, used = pcall(s.escape, s.holder or s.stack, self, s)
+		if not ok then local h = geterrorhandler and geterrorhandler(); if h then h(used) end
+		elseif used then return true end
+	end
+	if type(self.spec.onEscape) == "function" then
+		local ok, used = pcall(self.spec.onEscape, self)
+		if not ok then local h = geterrorhandler and geterrorhandler(); if h then h(used) end
+		elseif used then return true end
+	end
+	return false
 end
 
 function App:IsShown() return self.window ~= nil and self.window:IsShown() end
@@ -4854,28 +5297,20 @@ local function Dialog(app, suffix, W, H, title, intro, onShow)
 	f:SetSize(W, H)
 	f:SetFrameStrata("DIALOG")
 	f:SetToplevel(true)
-	f:SetClampedToScreen(true)
-	f:EnableMouse(true)
-	f:SetMovable(true)
-	f:RegisterForDrag("LeftButton")
-	f:SetScript("OnDragStart", function(self) self:StartMoving() end)
-	f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
+	UI.Movable(f)
 	f:Hide()
 	f:SetPoint("CENTER", UIParent, "CENTER", 0, 40)
 	WindowChrome(f, T)
-	local t = Text(f, T.fontHuge, T.text)
-	t:SetPoint("TOPLEFT", T.pad, -14)
-	t:SetPoint("RIGHT", f, "RIGHT", -44, 0)
-	t:SetWordWrap(false)
-	t:SetText(title)
+	local bar = UI.TitleBar(f, { app = app, title = title })
 	local sub = Text(f, T.fontSmall + 1, T.muted)
-	sub:SetPoint("TOPLEFT", t, "BOTTOMLEFT", 0, -8)
+	sub:SetPoint("TOPLEFT", f, "TOPLEFT", T.pad, -(TITLEBAR_H + 10))
 	sub:SetWidth(W - 2 * T.pad)
 	sub:SetText(intro)
-	f.title, f.intro = t, sub
-	f.top = 14 + 22 + 8 + math.ceil(sub:GetStringHeight() or 12) + 14
-	f.close = CloseButton(f, T)
+	f.title, f.intro = bar.title, sub
+	f.top = TITLEBAR_H + 10 + math.ceil(sub:GetStringHeight() or 12) + 14
+	f.close = bar.close
 	f:SetScript("OnShow", function(self)
+		UI.SettleWindow(self)
 		-- over the settings window it was opened from (same strata): above its deepest controls
 		local w = app.window
 		if w and w:IsShown() and w.GetFrameLevel then self:SetFrameLevel(math.min(9000, (w:GetFrameLevel() or 0) + 100)) end
@@ -5057,8 +5492,9 @@ end
 -- One window of ours at a time (EverlookUI 22). Our windows (every app window, the /edb home, and any frame an addon
 -- names with UI.FamilyWindow) take each other's place: when one opens while another is on screen, the other hides and
 -- the new one opens where it stood (top left corner on top left corner), with a small "< Name" back link in its
--- header that brings the old one back. Closing a window (Escape, its X) just closes it. Windows of other addons and
--- the game's own are never touched.
+-- header that brings the old one back; Escape goes back the same way (EverlookUI 28, UI.EscapeWindow). A window's X
+-- just closes it, and so does Escape on a window opened on its own. Windows of other addons and the game's own are
+-- never touched.
 --   UI.FamilyWindow(frame, info)   frame takes part; info: { backLabel, noHost, noHandOff, minWidth, minHeight }
 --   UI.HandOff(from, to)           show `to` in `from`'s place (from: default the one of ours on screen)
 --   UI.HandBack(frame)             the back link: hide `frame`, show the one it came from
@@ -5101,6 +5537,8 @@ local function placeAt(to, from)
 	local s = (from:GetEffectiveScale() or 1) / (to:GetEffectiveScale() or 1)
 	to:ClearAllPoints()
 	to:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", l * s, t * s)
+	-- a bigger window than the one it replaces stays on the screen (the game's clamping did that; it is off, EverlookUI 30)
+	if UI.KeepOnScreen then UI.KeepOnScreen(to) end
 end
 UI.PlaceAt = placeAt
 
@@ -5116,9 +5554,9 @@ end
 
 local function makeBack(f)
 	local T = ThemeOf(f)
-	local b = CreateFrame("Button", nil, f)
+	local b = CreateFrame("Button", nil, f.titleBar or f)
 	b:SetHeight(16)
-	b:SetFrameLevel((f:GetFrameLevel() or 0) + 20)
+	b:SetFrameLevel(((f.titleBar or f):GetFrameLevel() or 0) + 20)
 	b.icon = b:CreateTexture(nil, "ARTWORK")
 	b.icon:SetSize(9, 9)
 	b.icon:SetPoint("LEFT", 0, 0)
@@ -5132,6 +5570,7 @@ local function makeBack(f)
 		self.icon:SetVertexColor(rgba(T.text))
 		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
 		GameTooltip:AddLine("Back to " .. (self.label:GetText() or ""), 1, 1, 1)
+		GameTooltip:AddLine("Escape goes back too.", T.muted[1], T.muted[2], T.muted[3])
 		GameTooltip:Show()
 	end)
 	b:SetScript("OnLeave", function(self)
@@ -5151,7 +5590,8 @@ function UI.ShowBack(f)
 		if b and b:IsShown() then
 			b:Hide()
 			if b.swapped then b.swapped:Show(); b.swapped = nil end
-			if f.eluiBackAt then pcall(f.eluiBackAt, b, false) end
+			if f.eluiBackAt then pcall(f.eluiBackAt, b, false)
+			elseif f.titleBar then f.titleBar:Layout() end
 		end
 		return
 	end
@@ -5162,6 +5602,11 @@ function UI.ShowBack(f)
 	if b.swapped then b.swapped:Show(); b.swapped = nil end
 	if f.eluiBackAt then
 		f.eluiBackAt(b, true)
+	elseif f.titleBar then
+		-- in the title bar, after the window's name (EverlookUI 23)
+		f.titleBar.back = b
+		b:Show()
+		f.titleBar:Layout()
 	else
 		-- an app window: in place of the line under its name; else beside the window's title; else top left
 		local slot = f.app and (f.subtitle or f.versionText)
@@ -5282,7 +5727,8 @@ function UI.HostMinSize(f)
 		w = w or mw or f:GetWidth()
 		h = h or mh or f:GetHeight()
 	end
-	return tonumber(w) or 0, tonumber(h) or 0
+	-- its title bar isn't drawn inside the home
+	return tonumber(w) or 0, math.max(0, (tonumber(h) or 0) - barHeight(f))
 end
 
 -- Can `f` be drawn inside the home? Not when it says so (noHost), not a protected frame (secure buttons: the home
@@ -5297,7 +5743,7 @@ function UI.CanHost(f)
 end
 
 -- the window's own frame and controls that the home stands in for while it's hosted
-local HOSTED_CHROME = { "bgFill", "bgEdge", "accentLine", "eluiClose", "close", "grip", "eluiBack" }
+local HOSTED_CHROME = { "bgFill", "bgEdge", "accentLine", "titleBar", "eluiClose", "close", "grip", "eluiBack" }
 
 local function topWindow(f)
 	for _ = 1, 30 do
@@ -5309,6 +5755,515 @@ local function topWindow(f)
 end
 UI.TopWindow = topWindow
 
+------------------------------------------------------------------------
+-- Moving and resizing windows (EverlookUI 30): our own, never the game's. A window follows the mouse from where you
+-- took it and nothing else can place it meanwhile; it never jumps, snaps or grows from the wrong corner.
+--   UI.Movable(frame, opts)        the window moves by dragging it (its own empty space; UI.DragHandle and the title bar
+--                                  go through the same scripts). opts: onMoved = fn(frame) (save its place),
+--                                  onStart = fn(frame), canMove = fn(frame) -> false when it's locked,
+--                                  name = "for the move log", context = fn(frame) -> "what was shown"
+--   UI.Sizable(frame, grip, opts)  `grip` (a button in its bottom right corner) resizes it. opts: onSized = fn(frame),
+--                                  onStart, bounds = fn(frame) -> minW, minH, maxW, maxH (default: its resize bounds)
+--   UI.StartMove(frame) / UI.StopMove(frame) / UI.StartSize(frame) / UI.StopSize(frame) / UI.IsMoving(frame)
+--   UI.KeepOnScreen(frame)         puts a window that hangs off the screen back on it (not while it moves); true if so
+--   UI.HoldTopLeft(frame)          after restoring a saved place: held by its top left from now on, where it stands
+-- Why not StartMoving/StartSizing: the game clamps a window to the screen while it moves (one as tall as the screen
+-- snapped to the top at every pull), and when you let go it holds the window by whichever corner or edge is nearest
+-- (so a window that then changed size grew from there, and its top left jumped). Here the game's clamping is off, the
+-- window is held by its top left corner from the first moment to the last, it stays on the screen by itself (the top
+-- and left edge win when it doesn't fit), and while it moves or is resized every other SetPoint/ClearAllPoints on
+-- it is held back. A window that was already partly off the screen isn't pulled in when you take it: it may go back
+-- as far as it was, and no further once you bring it in.
+-- The move log: anything that tried to place a window while it moved, or moved it within 3 seconds after you let go,
+-- is noted with where from, where to and who called (UI.MoveLog(); "/x debug moves" prints it, in any addon of ours).
+-- An addon with saved variables keeps it across sessions: UI.SetMoveLogStore(table).
+------------------------------------------------------------------------
+local move = UI.move or {}
+UI.move = move
+move.log = move.log or {}
+move.opts = move.opts or setmetatable({}, { __mode = "k" })
+move.sizeOpts = move.sizeOpts or setmetatable({}, { __mode = "k" })
+move.guards = move.guards or setmetatable({}, { __mode = "k" })
+move.watch = move.watch or {}
+local MOVE_LOG_MAX, MOVE_WATCH, MOVE_PER_DRAG, MOVE_SLACK = 30, 3, 4, 1.5
+
+local function movePos(l, t)
+	if not (l and t) then return "?" end
+	return ("%d,%d"):format(math.floor(l + 0.5), math.floor(t + 0.5))
+end
+
+local function moveName(f)
+	local o = move.opts[f]
+	local n = (o and o.name) or (f.GetName and f:GetName())
+	if not n or n == "" then
+		local info = UI.windows[f]
+		n = info and type(info.title) == "string" and info.title or nil
+	end
+	return n or "a window"
+end
+
+local function moveStack()
+	local s = type(debugstack) == "function" and debugstack(3, 8, 0) or ""
+	if type(s) ~= "string" then return "" end
+	s = s:gsub("%[string \"@?([^\"]*)\"%]", "%1"):gsub("Interface[/\\]AddOns[/\\]", ""):gsub("[\r\n]+", " < ")
+	s = s:gsub("%s+", " "):gsub(" < $", "")
+	if #s > 420 then s = s:sub(1, 420) .. "..." end
+	return s
+end
+
+local function moveArgs(name, ...)
+	local parts = { name }
+	for i = 1, math.min(5, select("#", ...)) do
+		local v = select(i, ...)
+		if type(v) == "table" then v = (v.GetName and v:GetName()) or "frame" end
+		if type(v) == "number" then v = math.floor(v + 0.5) end
+		parts[#parts + 1] = tostring(v)
+	end
+	return table.concat(parts, " ")
+end
+
+-- One line in the move log. what: "held back while moving", "moved after a drag", ...
+local function moveRecord(f, what, fromL, fromT, toL, toT, detail, stack)
+	local o = move.opts[f]
+	local ctx
+	if o and o.context then
+		local ok, c = pcall(o.context, f)
+		ctx = ok and c and tostring(c) or nil
+	end
+	local e = {
+		at = type(date) == "function" and date("%m-%d %H:%M:%S") or "",
+		win = moveName(f), what = what, from = movePos(fromL, fromT), to = movePos(toL, toT),
+		size = movePos(f:GetWidth(), f:GetHeight()), ctx = ctx, detail = detail, stack = stack,
+	}
+	local log = move.log
+	log[#log + 1] = e
+	while #log > MOVE_LOG_MAX do table.remove(log, 1) end
+	return e
+end
+UI.RecordMove = moveRecord
+
+function UI.MoveLog() return move.log end
+
+function UI.ClearMoveLog()
+	for i = #move.log, 1, -1 do move.log[i] = nil end
+end
+
+-- Keeps the log in `store` (a table in an addon's saved variables) from now on; what was noted so far moves over.
+function UI.SetMoveLogStore(store)
+	if type(store) ~= "table" or store == move.log then return end
+	for _, e in ipairs(move.log) do store[#store + 1] = e end
+	while #store > MOVE_LOG_MAX do table.remove(store, 1) end
+	move.log = store
+end
+
+-- The last `n` (default 5) entries as lines of text, the newest last.
+function UI.MoveLogLines(n)
+	local log, out = move.log, {}
+	n = math.max(1, math.min(tonumber(n) or 5, MOVE_LOG_MAX))
+	for i = math.max(1, #log - n + 1), #log do
+		local e = log[i]
+		if type(e) == "table" then
+			out[#out + 1] = ("%s  %s: %s, %s -> %s (size %s)%s"):format(tostring(e.at or ""), tostring(e.win or "?"),
+				tostring(e.what or "?"), tostring(e.from or "?"), tostring(e.to or "?"), tostring(e.size or "?"),
+				e.ctx and (", " .. tostring(e.ctx)) or "")
+			if e.detail and e.detail ~= "" then out[#out + 1] = "    " .. tostring(e.detail) end
+			if e.stack and e.stack ~= "" then out[#out + 1] = "    by " .. tostring(e.stack) end
+		end
+	end
+	return out
+end
+
+-- The screen's size in `f`'s own units, and f's scale against the screen's pixels.
+local function moveScreen(f)
+	local us = (UIParent.GetEffectiveScale and UIParent:GetEffectiveScale()) or 1
+	local fs = (f.GetEffectiveScale and f:GetEffectiveScale()) or 1
+	if not fs or fs <= 0 then fs = 1 end
+	if not us or us <= 0 then us = 1 end
+	local k = us / fs
+	return (UIParent:GetWidth() or 1920) * k, (UIParent:GetHeight() or 1080) * k, fs
+end
+
+-- The one place a window is put: by its top left corner, against the screen's bottom left.
+local function movePlace(f, l, t)
+	local was = move.internal
+	move.internal = true
+	pcall(f.ClearAllPoints, f)
+	local ok, err = pcall(f.SetPoint, f, "TOPLEFT", UIParent, "BOTTOMLEFT", l, t)
+	move.internal = was
+	if not ok then report(err) end
+	return ok
+end
+
+-- A SetPoint, ClearAllPoints or SetAllPoints on a window that moves or was just let go, by anyone but the mover.
+local function moveIntercept(f, name, orig, ...)
+	local cur = move.cur
+	if cur and cur.frame == f then
+		cur.blocked = cur.blocked + 1
+		if cur.blocked <= MOVE_PER_DRAG then
+			moveRecord(f, cur.kind == "size" and "held back while resizing" or "held back while moving",
+				cur.seenL or cur.l, cur.seenT or cur.t, nil, nil, moveArgs(name, ...), moveStack())
+		end
+		return
+	end
+	local w = move.watch[f]
+	if not w then return orig(f, ...) end
+	orig(f, ...)
+	if name == "ClearAllPoints" then return end
+	local l, t = f:GetLeft(), f:GetTop()
+	if l and t and (math.abs(l - w.l) > MOVE_SLACK or math.abs(t - w.t) > MOVE_SLACK) then
+		w.n = w.n + 1
+		if w.n <= MOVE_PER_DRAG then
+			moveRecord(f, "moved after a drag", w.l, w.t, l, t, moveArgs(name, ...), moveStack())
+		end
+		w.l, w.t = l, t
+	end
+end
+
+local MOVE_GUARDED = { "SetPoint", "ClearAllPoints", "SetAllPoints" }
+
+local function moveGuard(f)
+	local had = move.guards[f]
+	if had then
+		local intact = true
+		for name, fn in pairs(had.fns) do
+			if rawget(f, name) ~= fn then intact = false end
+		end
+		if intact then return end
+		-- someone wrapped the window's methods since: ours go on top again
+		move.guards[f] = nil
+	end
+	local g = { saved = {}, fns = {} }
+	for _, name in ipairs(MOVE_GUARDED) do
+		local orig = f[name]
+		if type(orig) == "function" then
+			g.saved[name] = rawget(f, name)
+			local fn = function(self, ...)
+				if move.internal or self ~= f then return orig(self, ...) end
+				return moveIntercept(f, name, orig, ...)
+			end
+			g.fns[name] = fn
+			rawset(f, name, fn)
+		end
+	end
+	move.guards[f] = g
+end
+
+local function moveUnguard(f)
+	local g = move.guards[f]
+	if not g then return end
+	for name, fn in pairs(g.fns) do
+		-- only ours comes off: someone who wrapped it since keeps theirs
+		if rawget(f, name) == fn then rawset(f, name, g.saved[name]) end
+	end
+	move.guards[f] = nil
+end
+
+local function moveFinish()
+	local cur = move.cur
+	if not cur then return end
+	move.cur = nil
+	local f, o = cur.frame, cur.opts
+	f.eluiMoving, f.eluiSizing = nil, nil
+	if cur.blocked > MOVE_PER_DRAG then
+		moveRecord(f, ("held back %d more"):format(cur.blocked - MOVE_PER_DRAG), cur.seenL, cur.seenT)
+	end
+	local l, t = f:GetLeft(), f:GetTop()
+	if l and t and f:IsShown() then
+		move.watch[f] = { l = l, t = t, till = (GetTime and GetTime() or 0) + MOVE_WATCH, n = 0 }
+	else
+		move.watch[f] = nil
+		moveUnguard(f)
+	end
+	local cb = cur.kind == "size" and o.onSized or o.onMoved
+	if cb then
+		local ok, err = pcall(cb, f)
+		if not ok then report(err) end
+	end
+end
+
+-- Where the window goes for the cursor at (cx, cy): the same offset as when you took it, kept on the screen.
+local function moveTo(cx, cy)
+	local cur = move.cur
+	if not cur or cur.kind ~= "move" or not (cx and cy) then return end
+	local f = cur.frame
+	local sw, sh, s = moveScreen(f)
+	local l = cur.l + (cx - cur.x) / s
+	local t = cur.t + (cy - cur.y) / s
+	local w, h = f:GetWidth() or 0, f:GetHeight() or 0
+	-- the right and bottom edge first, so the left and top edge win for a window bigger than the screen
+	if l + w > sw + cur.overR then l = sw + cur.overR - w end
+	if l < -cur.overL then l = -cur.overL end
+	if t - h < -cur.overB then t = h - cur.overB end
+	if t > sh + cur.overT then t = sh + cur.overT end
+	movePlace(f, l, t)
+	-- brought in from off the screen: that is how far it may go from now on
+	cur.overL = math.min(cur.overL, math.max(0, -l))
+	cur.overR = math.min(cur.overR, math.max(0, l + w - sw))
+	cur.overT = math.min(cur.overT, math.max(0, t - sh))
+	cur.overB = math.min(cur.overB, math.max(0, h - t))
+	cur.seenL, cur.seenT = f:GetLeft(), f:GetTop()
+end
+UI.MoveTo = moveTo
+
+local function moveBounds(f, o)
+	local minW, minH, maxW, maxH
+	if o.bounds then minW, minH, maxW, maxH = o.bounds(f)
+	elseif f.GetResizeBounds then minW, minH, maxW, maxH = f:GetResizeBounds()
+	elseif f.GetMinResize then
+		minW, minH = f:GetMinResize()
+		if f.GetMaxResize then maxW, maxH = f:GetMaxResize() end
+	end
+	minW, minH = tonumber(minW) or o.minW or 120, tonumber(minH) or o.minH or 60
+	maxW, maxH = tonumber(maxW) or 0, tonumber(maxH) or 0
+	return minW, minH, maxW > 0 and maxW or nil, maxH > 0 and maxH or nil
+end
+
+-- The window's size for the cursor at (cx, cy): its bottom right corner follows the mouse, the top left stays; never
+-- smaller or bigger than its bounds, never past the screen's right or bottom edge.
+local function sizeTo(cx, cy)
+	local cur = move.cur
+	if not cur or cur.kind ~= "size" or not (cx and cy) then return end
+	local f = cur.frame
+	local sw, _, s = moveScreen(f)
+	local minW, minH, maxW, maxH = moveBounds(f, cur.opts)
+	local w = cur.w + (cx - cur.x) / s
+	local h = cur.h - (cy - cur.y) / s
+	local limW, limH = math.max(sw - cur.l, cur.w), math.max(cur.t, cur.h)
+	if maxW then limW = math.min(limW, maxW) end
+	if maxH then limH = math.min(limH, maxH) end
+	w = math.max(minW, math.min(w, limW))
+	h = math.max(minH, math.min(h, limH))
+	f:SetSize(w, h)
+	cur.seenL, cur.seenT = f:GetLeft(), f:GetTop()
+end
+UI.SizeTo = sizeTo
+
+local function moveTick()
+	local cur = move.cur
+	if cur then
+		local f = cur.frame
+		if not f:IsVisible() or locked(f) or (IsMouseButtonDown and not IsMouseButtonDown("LeftButton")) then
+			moveFinish()
+		else
+			-- something moved it that didn't go through SetPoint (the game itself, a parent, a scale)
+			local l, t = f:GetLeft(), f:GetTop()
+			if l and t and cur.seenL and cur.seenT
+				and (math.abs(l - cur.seenL) > MOVE_SLACK or math.abs(t - cur.seenT) > MOVE_SLACK) then
+				cur.drift = (cur.drift or 0) + 1
+				if cur.drift <= MOVE_PER_DRAG then
+					moveRecord(f, cur.kind == "size" and "moved by something else while resizing" or "moved by something else while moving",
+						cur.seenL, cur.seenT, l, t, ("scale %.2f"):format((f.GetEffectiveScale and f:GetEffectiveScale()) or 1))
+				end
+			end
+			local cx, cy = GetCursorPosition()
+			if cur.kind == "size" then sizeTo(cx, cy) else moveTo(cx, cy) end
+		end
+	end
+	local now = GetTime and GetTime() or 0
+	for f, w in pairs(move.watch) do
+		if now >= w.till or not f:IsShown() then
+			move.watch[f] = nil
+			if not (move.cur and move.cur.frame == f) then moveUnguard(f) end
+		else
+			local l, t = f:GetLeft(), f:GetTop()
+			if l and t and (math.abs(l - w.l) > MOVE_SLACK or math.abs(t - w.t) > MOVE_SLACK) then
+				w.n = w.n + 1
+				if w.n <= MOVE_PER_DRAG then
+					moveRecord(f, "moved after a drag, not by SetPoint", w.l, w.t, l, t,
+						("scale %.2f"):format((f.GetEffectiveScale and f:GetEffectiveScale()) or 1))
+				end
+				w.l, w.t = l, t
+			end
+		end
+	end
+	if not move.cur and not next(move.watch) and move.driver then move.driver:Hide() end
+end
+UI.MoveTick = moveTick
+
+local function moveDriver()
+	local d = move.driver
+	if not d then
+		d = CreateFrame("Frame")
+		d:Hide()
+		move.driver = d
+	end
+	d:SetScript("OnUpdate", moveTick) -- the newest copy's
+	return d
+end
+
+-- The window that really moves: one drawn inside the home moves the home.
+local function moveTarget(f)
+	if type(f) ~= "table" or not f.GetLeft then return nil end
+	if f.eluiHosted and f.GetParent and f:GetParent() then
+		local top = topWindow(f:GetParent())
+		if top and top ~= f then return top end
+	end
+	return f
+end
+
+local function moveBegin(f, kind, o)
+	if move.cur then
+		if move.cur.frame == f then return move.cur.kind == kind end
+		moveFinish()
+	end
+	if locked(f) then return false end
+	if o.canMove and not o.canMove(f) then return false end
+	local l, t = f:GetLeft(), f:GetTop()
+	if not (l and t) then return false end
+	local cx, cy = GetCursorPosition()
+	if not (cx and cy) then return false end
+	local w, h = f:GetWidth() or 0, f:GetHeight() or 0
+	local sw, sh = moveScreen(f)
+	move.cur = { kind = kind, frame = f, opts = o, l = l, t = t, w = w, h = h, x = cx, y = cy, blocked = 0,
+		overL = math.max(0, -l), overR = math.max(0, l + w - sw), overT = math.max(0, t - sh), overB = math.max(0, h - t) }
+	move.watch[f] = nil
+	if f.SetClampedToScreen then f:SetClampedToScreen(false) end
+	moveGuard(f)
+	-- held by its top left corner from the first moment (it doesn't move by this)
+	movePlace(f, l, t)
+	move.cur.seenL, move.cur.seenT = f:GetLeft(), f:GetTop()
+	if kind == "size" then f.eluiSizing = true else f.eluiMoving = true end
+	if o.onStart then
+		local ok, err = pcall(o.onStart, f)
+		if not ok then report(err) end
+	end
+	moveDriver():Show()
+	return true
+end
+
+function UI.StartMove(f)
+	f = moveTarget(f)
+	if not f then return false end
+	return moveBegin(f, "move", move.opts[f] or {})
+end
+
+function UI.StopMove(f)
+	local cur = move.cur
+	if not cur or cur.kind ~= "move" then return end
+	if f == nil or moveTarget(f) == cur.frame then moveFinish() end
+end
+
+function UI.StartSize(f)
+	if type(f) ~= "table" or not f.GetLeft or f.eluiHosted then return false end
+	return moveBegin(f, "size", move.sizeOpts[f] or {})
+end
+
+function UI.StopSize(f)
+	local cur = move.cur
+	if not cur or cur.kind ~= "size" then return end
+	if f == nil or f == cur.frame then moveFinish() end
+end
+
+-- "move" or "size" while `f` (default: any window) is being moved or resized.
+function UI.IsMoving(f)
+	local cur = move.cur
+	if cur and (f == nil or cur.frame == f) then return cur.kind end
+	return nil
+end
+
+-- A window that hangs off the screen comes back on it (the top and left edge win when it doesn't fit). Not while it
+-- moves, not one drawn inside the home, not a protected one in combat. True when it was moved.
+function UI.KeepOnScreen(f)
+	if type(f) ~= "table" or not f.GetLeft or f.eluiHosted or locked(f) then return false end
+	if move.cur and move.cur.frame == f then return false end
+	local l, t, w, h = f:GetLeft(), f:GetTop(), f:GetWidth(), f:GetHeight()
+	if not (l and t and w and h) then return false end
+	local sw, sh = moveScreen(f)
+	local nl, nt = l, t
+	if nl + w > sw then nl = sw - w end
+	if nl < 0 then nl = 0 end
+	if nt - h < 0 then nt = h end
+	if nt > sh then nt = sh end
+	if math.abs(nl - l) < 0.5 and math.abs(nt - t) < 0.5 then return false end
+	movePlace(f, nl, nt)
+	local w8 = move.watch[f]
+	if w8 then
+		w8.n = w8.n + 1
+		if w8.n <= MOVE_PER_DRAG then moveRecord(f, "put back on the screen after a drag", l, t, nl, nt, nil, moveStack()) end
+		w8.l, w8.t = f:GetLeft() or nl, f:GetTop() or nt
+	end
+	return true
+end
+
+-- A window put back at a saved place: held by its top left corner from now on, where it stands. A place saved by
+-- an older version was held by whichever corner or edge the game chose, and a window that then changed size grew
+-- from there. Call it after the SetPoint that restores a saved place (not for a default place: a window that opens
+-- centred stays centred). Done at once when the window's place is known, else when it is next shown.
+function UI.HoldTopLeft(f)
+	if type(f) ~= "table" or not f.GetLeft then return end
+	f.eluiHoldTopLeft = true
+	if f.eluiHosted or locked(f) or (move.cur and move.cur.frame == f) then return end
+	if f.GetParent and f:GetParent() ~= UIParent then return end
+	if not (f.GetNumPoints and f:GetNumPoints() == 1) then f.eluiHoldTopLeft = nil return end
+	local p, rel, rp = f:GetPoint(1)
+	if not (rel == nil or rel == UIParent) or p == "TOPLEFT" then f.eluiHoldTopLeft = nil return end
+	local l, t = f:GetLeft(), f:GetTop()
+	if not (l and t) then return end -- not laid out yet: when it's shown
+	f.eluiHoldTopLeft = nil
+	movePlace(f, l, t)
+end
+
+-- When a window of ours is shown: a restored place is held by the top left (UI.HoldTopLeft), and a window that is
+-- off the screen comes back on it (the game's clamping did that, and it is off).
+function UI.SettleWindow(f)
+	if type(f) ~= "table" or not f.GetLeft or f.eluiHosted or locked(f) then return end
+	if move.cur and move.cur.frame == f then return end
+	if f.GetParent and f:GetParent() ~= UIParent then return end
+	if f.eluiHoldTopLeft then UI.HoldTopLeft(f) end
+	UI.KeepOnScreen(f)
+end
+
+function UI.Movable(f, opts)
+	if type(f) ~= "table" or not f.SetScript then return f end
+	move.opts[f] = type(opts) == "table" and opts or move.opts[f] or {}
+	if f.SetClampedToScreen then f:SetClampedToScreen(false) end
+	if f.SetMovable then f:SetMovable(true) end
+	if f.EnableMouse then f:EnableMouse(true) end
+	if f.RegisterForDrag then f:RegisterForDrag("LeftButton") end
+	f:SetScript("OnDragStart", function(self) UI.StartMove(self) end)
+	f:SetScript("OnDragStop", function(self) UI.StopMove(self) end)
+	if not f.eluiMoveHooked then
+		f.eluiMoveHooked = true
+		f:HookScript("OnMouseUp", function(self) UI.StopMove(self) end)
+		f:HookScript("OnHide", function(self)
+			local cur = move.cur
+			if cur and cur.frame == self and not self:IsShown() then moveFinish() end
+		end)
+		f:HookScript("OnShow", function(self) UI.SettleWindow(self) end)
+	end
+	return f
+end
+
+function UI.Sizable(f, grip, opts)
+	if type(f) ~= "table" or type(grip) ~= "table" or not grip.SetScript then return grip end
+	move.sizeOpts[f] = type(opts) == "table" and opts or move.sizeOpts[f] or {}
+	if f.SetResizable then f:SetResizable(true) end
+	grip:SetScript("OnMouseDown", function(_, button) if button == "LeftButton" then UI.StartSize(f) end end)
+	grip:SetScript("OnMouseUp", function() UI.StopSize(f) end)
+	if not grip.eluiSizeHooked then
+		grip.eluiSizeHooked = true
+		grip:HookScript("OnHide", function() UI.StopSize(f) end)
+	end
+	return grip
+end
+
+-- "/x debug moves" in any addon of ours: the last entries of the move log ("clear" empties it).
+function UI.PrintMoveLog(print_, rest)
+	rest = tostring(rest or ""):lower()
+	if rest:find("clear", 1, true) then
+		UI.ClearMoveLog()
+		print_("move log: cleared.")
+		return
+	end
+	local lines = UI.MoveLogLines(tonumber(rest:match("%d+")) or 5)
+	if #lines == 0 then
+		print_("move log: nothing noted. Every window moved only where you dragged it.")
+		return
+	end
+	print_(("move log: %d noted, the newest last (\"debug moves clear\" empties it):"):format(#move.log))
+	for _, line in ipairs(lines) do print_(line) end
+end
+
 -- Makes `handle` (a part that takes the mouse but has nothing to click: a tooltip area, a header) move the window it
 -- sits in, the way the window's own empty space does: through the window's own drag scripts, so it saves its place
 -- as always. A window drawn inside the home moves the home.
@@ -5319,7 +6274,7 @@ function UI.DragHandle(handle)
 	handle:SetScript("OnDragStart", function(self)
 		local w = topWindow(self)
 		local fn = w and w:GetScript("OnDragStart")
-		if fn then fn(w) elseif w and w.IsMovable and w:IsMovable() then w:StartMoving() end
+		if fn then fn(w) elseif w and w.IsMovable and w:IsMovable() then UI.StartMove(w) end
 		self.eluiDragging = w
 	end)
 	handle:SetScript("OnDragStop", function(self)
@@ -5327,7 +6282,7 @@ function UI.DragHandle(handle)
 		self.eluiDragging = nil
 		if not w then return end
 		local fn = w:GetScript("OnDragStop")
-		if fn then fn(w) else w:StopMovingOrSizing() end
+		if fn then fn(w) else UI.StopMove(w) end
 	end)
 	return handle
 end
@@ -5375,12 +6330,25 @@ function UI.HostFrame(f, container, view)
 	f:SetFrameStrata(container:GetFrameStrata())
 	f:SetFrameLevel((container:GetFrameLevel() or 0) + 2)
 	f:ClearAllPoints()
-	f:SetAllPoints(container)
-	-- Escape: the window's own first (a search clears), then the whole home closes
+	-- a window with a title bar: the bar is hidden and the content under it moves up to the home's top; the strip
+	-- above the container doesn't take clicks (the home's tabs are there)
+	local bh = barHeight(f)
+	if bh > 0 then
+		f:SetPoint("TOPLEFT", container, "TOPLEFT", 0, bh)
+		f:SetPoint("BOTTOMRIGHT", container, "BOTTOMRIGHT", 0, 0)
+		if f.GetHitRectInsets and f.SetHitRectInsets then
+			saved.insets = { f:GetHitRectInsets() }
+			f:SetHitRectInsets(0, 0, bh, 0)
+		end
+	else
+		f:SetAllPoints(container)
+	end
+	-- Escape: the window's own first (a search clears), then the home's own (it goes back, or closes)
 	f.eluiEscape = function(self)
 		if saved.escape and saved.escape(self) then return true end
+		if UI.EscapeModal and UI.EscapeModal(self) then return true end
 		local top = topWindow(container)
-		if top and top.Hide then top:Hide() end
+		if top and top.Hide then UI.EscapeWindow(top) end
 		return true
 	end
 	if not f:IsShown() then f:Show() end
@@ -5407,6 +6375,7 @@ function UI.UnhostFrame(f)
 		if #saved.points == 0 then f:SetPoint("CENTER") end
 		if saved.w and saved.h then f:SetSize(saved.w, saved.h) end
 		if f.SetClampedToScreen and saved.clamped ~= nil then f:SetClampedToScreen(saved.clamped) end
+		if saved.insets and f.SetHitRectInsets then f:SetHitRectInsets(unpack(saved.insets)) end
 		f:SetScript("OnDragStart", saved.drag)
 		f:SetScript("OnDragStop", saved.dragStop)
 		f.eluiEscape = saved.escape
@@ -5571,11 +6540,14 @@ end
 --       badge = fn() -> short text,                 -- the nav row's quiet badge, only when there is something to say
 --       rows = { { label, value = text or fn, icon, desc, onClick = fn, shown = fn } } or fn() -> rows (3-6),
 --       primary = { label, onClick = fn },          -- the one gold button
+--       banner = "Interface\\AddOns\\...\\XBanner",   -- a 4:1 picture behind the page's header (EverlookUI 25;
+--                                                     default: its app's spec.banner)
 --       open = fn,                                  -- "Open <title>": the addon's own window (default: its slash)
 --       settings = fn }                             -- "Settings": the addon's own settings
 --   UI.HomePageOf(folder), UI.OnHomePage(fn)        the page (registered, or one made from its app); listen for new ones
 --   UI.HomeLists(hidden, skip)                      the nav: yours (loaded) and more (off, broken, missing; not hidden)
---   UI.HomeView(parent, opts)                       the right side: v:ShowAddon(folder) draws that addon's page
+--   UI.HomeView(parent, opts)                       the right side: v:ShowAddon(folder) draws that addon's page;
+--                                                   v:ShowList() goes back from a drawn tab to its list (EverlookUI 28)
 -- No secure frames anywhere here, so the window can always close on Escape, in combat too.
 ------------------------------------------------------------------------
 UI.homePages = UI.homePages or {}
@@ -5737,12 +6709,16 @@ function UI.HomePageOf(folder)
 		merged.icon = merged.icon or fam.icon
 		merged.what = merged.what or fam.what
 		merged.slash = merged.slash or fam.slash
+		if merged.banner == nil then
+			local a = appOf(folder)
+			merged.banner = a and a.spec and a.spec.banner or nil
+		end
 		if not merged.open and fam.slash then merged.open = function() UI.RunSlash(fam.slash, "") end end
 		return merged
 	end
 	local app = appOf(folder)
 	local page = { addon = folder, title = fam.short or (app and app.name) or folder, icon = fam.icon, what = fam.what,
-		slash = fam.slash or (app and app.slash), made = true }
+		slash = fam.slash or (app and app.slash), made = true, banner = app and app.spec and app.spec.banner or nil }
 	if app then
 		local rows = {}
 		for _, id in ipairs(app:NavOrder()) do
@@ -5802,6 +6778,74 @@ UI.HomeValue = homeValue
 
 local HOME_ROW_H, HOME_MAX_ROWS = 34, 8
 local HOME_TAB_H = 30
+local HOME_BANNER_H = 104 -- the banner behind a page's header in the home: low, so the page keeps its room
+
+-- A tab strip (EverlookUI 23): the home's addon pages and its Dungeons use the same one. UI.TabStrip(parent, T) is the
+-- strip (HOME_TAB_H high, a thin accent line under it); UI.Tab(strip, T, onClick) one tab: b.label, b.value (a quiet
+-- count after it), b.desc (a tooltip), b:SetActive(on) (accent text and a line under it), b:FitWidth().
+UI.TAB_H = HOME_TAB_H
+function UI.TabStrip(parent, T)
+	T = T or ThemeOf(parent)
+	local ac = T.accent
+	local strip = CreateFrame("Frame", nil, parent)
+	strip:SetHeight(HOME_TAB_H)
+	strip.line = U.Solid(strip, "BORDER", ac[1], ac[2], ac[3], 0.35)
+	strip.line:SetHeight(1)
+	strip.line:SetPoint("BOTTOMLEFT", 0, 0)
+	strip.line:SetPoint("BOTTOMRIGHT", 0, 0)
+	return strip
+end
+
+function UI.Tab(strip, T, onClick)
+	T = T or ThemeOf(strip)
+	local b = CreateFrame("Button", nil, strip)
+	b:SetHeight(HOME_TAB_H)
+	b.hover = U.Round(b, 4, "BACKGROUND")
+	b.hover:SetPoint("TOPLEFT", 0, -2)
+	b.hover:SetPoint("BOTTOMRIGHT", 0, 3)
+	b.hover:SetVertexColor(rgba(T.surfaceHi))
+	b.hover:Hide()
+	b.label = Text(b, T.font, T.muted)
+	b.label:SetPoint("LEFT", 12, 1)
+	b.label:SetWordWrap(false)
+	b.value = Text(b, T.fontSmall, T.muted)
+	b.value:SetPoint("LEFT", b.label, "RIGHT", 6, 0)
+	b.value:SetWordWrap(false)
+	b.under = U.Solid(b, "ARTWORK", rgba(T.accent))
+	b.under:SetHeight(2)
+	b.under:SetPoint("BOTTOMLEFT", 6, 0)
+	b.under:SetPoint("BOTTOMRIGHT", -6, 0)
+	b.under:Hide()
+	b:SetScript("OnEnter", function(self)
+		if not self.active then self.hover:Show(); self.label:SetTextColor(rgba(T.text)) end
+		if self.desc then
+			GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+			GameTooltip:AddLine(self.label:GetText() or "", 1, 1, 1)
+			GameTooltip:AddLine(self.desc, nil, nil, nil, true)
+			GameTooltip:Show()
+		end
+	end)
+	b:SetScript("OnLeave", function(self)
+		self.hover:Hide()
+		if not self.active then self.label:SetTextColor(rgba(T.muted)) end
+		GameTooltip:Hide()
+	end)
+	b:SetScript("OnClick", function(self) GameTooltip:Hide(); if onClick then onClick(self) end end)
+	function b:SetActive(on)
+		self.active = on and true or false
+		self.label:SetTextColor(rgba(on and T.accent or T.muted))
+		self.under:SetShown(self.active)
+		self.hover:Hide()
+	end
+	function b:FitWidth()
+		local w = math.ceil(StringWidth(self.label)) + 24
+		local vw = (self.value:GetText() or "") ~= "" and math.ceil(StringWidth(self.value)) or 0
+		if vw > 0 then w = w + vw + 6 end
+		self:SetWidth(w)
+		return w
+	end
+	return b
+end
 
 -- An addon's own colour (UI.Family's color), for its icon in the home's list and on its page; else the theme's accent.
 function UI.FamilyColor(folder, T)
@@ -5862,15 +6906,38 @@ function UI.HomeView(parent, opts)
 	end
 	v.wash = wash
 
+	-- the addon's banner (EverlookUI 25): across the top, the header drawn over its left side on a soft dark scrim
+	local backdrop = UI.BannerBackdrop(v, HOME_BANNER_H, T)
+	v.banner = backdrop.tex
+	v.bannerH = 0
+	function v:SetBanner(path)
+		self.bannerH = backdrop:Set(path)
+		wash:SetShown(not path)
+		self.onBanner = path and true or nil
+		self:BannerText()
+	end
+	-- on a picture the header's text gets a solid shadow, and its grey lines a lighter grey, so they read
+	local function legible(fs, on, color)
+		if not fs then return end
+		if on then fs:SetShadowColor(0, 0, 0, 1); fs:SetShadowOffset(1, -1) else fs:SetShadowOffset(0, 0) end
+		if color then fs:SetTextColor(rgba(color)) end
+	end
+	local LIGHT = { 0.82, 0.84, 0.88, 1 }
+	function v:BannerText()
+		local on = self.onBanner
+		legible(title, on)
+		legible(what, on, on and LIGHT or T.muted)
+		legible(status, on, on and LIGHT or T.muted)
+		for _, l in ipairs(self.links or {}) do
+			legible(l.label, on, on and LIGHT or (l.def and l.def.style == "accent" and T.accent or T.muted))
+			if l.icon then l.icon:SetVertexColor(rgba(on and LIGHT or T.muted)) end
+		end
+	end
+
 	-- the tabs: one strip, the same for every addon; a thin accent line under it
-	local strip = CreateFrame("Frame", nil, v)
-	strip:SetHeight(HOME_TAB_H)
+	local strip = UI.TabStrip(v, T)
 	strip:SetPoint("LEFT", v, "LEFT", 0, 0)
 	strip:SetPoint("RIGHT", v, "RIGHT", 0, 0)
-	strip.line = U.Solid(strip, "BORDER", ac[1], ac[2], ac[3], 0.35)
-	strip.line:SetHeight(1)
-	strip.line:SetPoint("BOTTOMLEFT", 0, 0)
-	strip.line:SetPoint("BOTTOMRIGHT", 0, 0)
 	strip:Hide()
 	v.strip = strip
 	v.tabs = {}
@@ -5898,6 +6965,8 @@ function UI.HomeView(parent, opts)
 	local function link(i)
 		if not links[i] then
 			links[i] = ToolLink(v, T, { label = "", icon = "gear" }, function(self) if self.fn then self.fn() end end)
+			-- after the pointer leaves, a link on a banner goes back to the banner's lighter grey
+			links[i]:HookScript("OnLeave", function() if v.onBanner then v:BannerText() end end)
 		end
 		return links[i]
 	end
@@ -5905,39 +6974,7 @@ function UI.HomeView(parent, opts)
 	local function tab(i)
 		local b = v.tabs[i]
 		if b then return b end
-		b = CreateFrame("Button", nil, strip)
-		b:SetHeight(HOME_TAB_H)
-		b.hover = U.Round(b, 4, "BACKGROUND")
-		b.hover:SetPoint("TOPLEFT", 0, -2)
-		b.hover:SetPoint("BOTTOMRIGHT", 0, 3)
-		b.hover:SetVertexColor(rgba(T.surfaceHi))
-		b.hover:Hide()
-		b.label = Text(b, T.font, T.muted)
-		b.label:SetPoint("LEFT", 12, 1)
-		b.label:SetWordWrap(false)
-		b.value = Text(b, T.fontSmall, T.muted)
-		b.value:SetPoint("LEFT", b.label, "RIGHT", 6, 0)
-		b.value:SetWordWrap(false)
-		b.under = U.Solid(b, "ARTWORK", rgba(T.accent))
-		b.under:SetHeight(2)
-		b.under:SetPoint("BOTTOMLEFT", 6, 0)
-		b.under:SetPoint("BOTTOMRIGHT", -6, 0)
-		b.under:Hide()
-		b:SetScript("OnEnter", function(self)
-			if not self.active then self.hover:Show(); self.label:SetTextColor(rgba(T.text)) end
-			if self.desc then
-				GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-				GameTooltip:AddLine(self.label:GetText() or "", 1, 1, 1)
-				GameTooltip:AddLine(self.desc, nil, nil, nil, true)
-				GameTooltip:Show()
-			end
-		end)
-		b:SetScript("OnLeave", function(self)
-			self.hover:Hide()
-			if not self.active then self.label:SetTextColor(rgba(T.muted)) end
-			GameTooltip:Hide()
-		end)
-		b:SetScript("OnClick", function(self) GameTooltip:Hide(); v:Run(self.fn, self.index) end)
+		b = UI.Tab(strip, T, function(self) v:Run(self.fn, self.index) end)
 		v.tabs[i] = b
 		return b
 	end
@@ -6073,6 +7110,34 @@ function UI.HomeView(parent, opts)
 		return true
 	end
 
+	-- Back to the addon's list (its rows and the gold button) from whatever is drawn here: the "Overview" link, or a
+	-- click on the addon in the home's own list. It stays on the list for this visit and the next (the tab shown last
+	-- is forgotten). True when something was drawn.
+	function v:ShowList()
+		if not self.hosted then return false end
+		self:Release()
+		self.autoFor = self.folder
+		local st = opts.store and opts.store()
+		if type(st) == "table" and self.folder then st[self.folder] = nil end
+		self:Paint()
+		return true
+	end
+
+	-- Escape, before the home closes (EverlookUI 29): what's drawn here gets a go first (an app page's own steps, a
+	-- window's own Escape). The home asks this from its own Escape. True when the key was used.
+	function v:Escape()
+		local cur = self.hosted
+		if not cur then return false end
+		if cur.app and cur.app.Escape then return cur.app:Escape() and true or false end
+		local saved = cur.frame and cur.frame.eluiHosted
+		if saved and type(saved.escape) == "function" then
+			local ok, used = pcall(saved.escape, cur.frame)
+			if not ok then report(used) return false end
+			return used and true or false
+		end
+		return false
+	end
+
 	-- A hosted window closed itself: the page shows its list again.
 	function v:Lost(f)
 		if self.hosted and self.hosted.frame == f then
@@ -6124,8 +7189,17 @@ function UI.HomeView(parent, opts)
 
 	-- lays out the header, the tabs and either what's drawn or the list of rows with the gold button
 	local function layout(rowList, primaryDef, linkDefs, statusText, tabDefs)
+		-- over a banner the status line keeps to the banner's darker left side
+		status:ClearAllPoints()
+		status:SetPoint("TOPLEFT", 38, -36)
+		if v.bannerH > 0 then
+			status:SetPoint("RIGHT", v, "LEFT", math.max(200, math.floor((v:GetWidth() or 600) * 0.5)), 0)
+		else
+			status:SetPoint("RIGHT", v, "RIGHT", -10, 0)
+		end
 		status:SetText(statusText or "")
 		local y = 36 + ((statusText and statusText ~= "") and (math.ceil(status:GetStringHeight() or 14) + 12) or 4)
+		if v.bannerH > 0 then y = math.max(y, v.bannerH + 8) end
 		v.tabDefs = tabDefs or {}
 		local hosted = v.hosted
 		-- tabs
@@ -6163,11 +7237,7 @@ function UI.HomeView(parent, opts)
 				b:SetPoint("BOTTOMLEFT", strip, "BOTTOMLEFT", x, 0)
 				b:SetWidth(widths[i])
 				x = x + widths[i]
-				local on = hosted ~= nil and hosted.tab == i
-				b.active = on
-				b.label:SetTextColor(rgba(on and T.accent or T.muted))
-				b.under:SetShown(on)
-				b.hover:Hide()
+				b:SetActive(hosted ~= nil and hosted.tab == i)
 				b:Show()
 			end
 			y = y + HOME_TAB_H + 10
@@ -6208,6 +7278,8 @@ function UI.HomeView(parent, opts)
 		if n > 0 then y = y + n * HOME_ROW_H + 8 + 16 end
 		-- one gold button: only while nothing is drawn (what's drawn may have its own); else it's a link top right
 		local lnk = {}
+		-- something is drawn: the way back to the list, first in the row
+		if hosted then lnk[1] = { label = "Overview", icon = "chevron-left", run = true, onClick = function() v:ShowList() end } end
 		if primaryDef and not hosted then
 			primary:SetText(homeValue(primaryDef.label) or "")
 			primary:SetWidth(math.max(140, math.ceil(primary.label:GetStringWidth() or 100) + 40))
@@ -6236,9 +7308,11 @@ function UI.HomeView(parent, opts)
 		end
 		for i = #lnk + 1, #links do links[i]:Hide() end
 		what:SetPoint("RIGHT", prev or v, prev and "LEFT" or "RIGHT", -8, 0)
+		v:BannerText()
 	end
 
 	local function head(e, page, dim)
+		v:SetBanner(not dim and page and page.banner or nil)
 		local color = UI.FamilyColor(e.folder, T)
 		UI.SetIcon(icon, (page and page.icon) or e.icon or "puzzle")
 		icon:SetVertexColor(rgba(dim and T.muted or color))
@@ -6314,18 +7388,21 @@ function UI.HomeView(parent, opts)
 		local state, reason = UI.AddonState(folder)
 		if state == "loaded" or UI.homePages[folder] then
 			local tabs = loaded(e, UI.HomePageOf(folder))
-			-- the first visit of this page while the home is open: the tab used last (or the first) is shown
+			-- the first visit of this page while the home is open: the tab you used last is shown again, but only one
+			-- that showed a page here before (remembered when it did) or one the addon marks page = true. Opening the
+			-- page never clicks anything else for you: a tab that does something (unlock, copy, test) only runs when
+			-- you click it. Nothing remembered: the page's list.
 			if not self.hosted and #tabs > 0 and self.autoFor ~= folder then
 				self.autoFor = folder
 				local st = opts.store and opts.store()
 				local want = type(st) == "table" and st[folder] or nil
 				local pick
 				for i, d in ipairs(tabs) do
-					if homeValue(d.label) == want and not self.nohost[key(d.label)] then pick = i break end
+					if not d.action and homeValue(d.label) == want and not self.nohost[key(d.label)] then pick = i break end
 				end
 				if not pick then
 					for i, d in ipairs(tabs) do
-						if not self.nohost[key(d.label)] then pick = i break end
+						if d.page == true and not self.nohost[key(d.label)] then pick = i break end
 					end
 				end
 				if pick then self:Run(tabs[pick].onClick, pick) end
@@ -6351,6 +7428,181 @@ function UI.HomeView(parent, opts)
 		self.autoFor = nil
 	end)
 	return v
+end
+
+------------------------------------------------------------------------
+-- A mode panel (EverlookUI 29): the one small panel every addon shows while a mode is on (moving frames, a test, an
+-- edit mode), so a mode always has the same visible way out. A line of text, one button that ends the mode, and a
+-- muted hint under it; Escape ends it too (out of combat; every other key reaches the game).
+--   local p = UI.ModePanel({ text = "Drag the bars where you want them." or fn, button = "Done" or fn,
+--                            hint = "Esc: lock" (default "Esc: <button>"; with onCancel "Esc: cancel"),
+--                            onEnd = fn(panel),      -- the button: keep what was done, leave the mode
+--                            onCancel = fn(panel),   -- Escape, when leaving by Escape should undo (default: onEnd)
+--                            title = "Whack", icon = "sword", theme = T, width = 300, name = "GlobalName",
+--                            point = { "TOP", UIParent, "TOP", 0, -120 } })
+--   p:Open() / p:Close() (no callback) / p:Refresh() (reads text and button again) / p:IsShown()
+--   p:End() and p:Cancel() do what the button and Escape do. The panel moves by dragging; it never takes focus.
+------------------------------------------------------------------------
+function UI.ModePanel(def)
+	assert(type(def) == "table", "ModePanel needs a table")
+	local T = def.theme or UI.Theme
+	local W = math.max(220, math.min(420, def.width or 300))
+	local p = CreateFrame("Frame", def.name, UIParent)
+	p.eluiTheme = T
+	p.def = def
+	p:SetSize(W, 96)
+	p:SetFrameStrata("DIALOG")
+	UI.Movable(p)
+	local pt = def.point
+	if type(pt) == "table" and pt[1] then p:SetPoint(unpack(pt)) else p:SetPoint("TOP", UIParent, "TOP", 0, -120) end
+	p:Hide()
+	WindowChrome(p, T)
+	UI.RegisterWindow(p, { title = def.title or "Mode", noTaskbar = true, noHost = true })
+	local top = 12
+	if def.title then
+		local bar = UI.TitleBar(p, { title = def.title, icon = def.icon, onClose = function() p:End() end })
+		p.title = bar.title
+		top = TITLEBAR_H + 10
+	end
+	local text = Text(p, T.font, T.text)
+	text:SetPoint("TOPLEFT", 14, -top)
+	text:SetWidth(W - 28)
+	text:SetJustifyH("LEFT")
+	p.text = text
+	local hint = Text(p, T.fontSmall + 1, T.muted)
+	hint:SetWordWrap(false)
+	p.hint = hint
+	local function value(x)
+		if type(x) ~= "function" then return x end
+		local ok, r = pcall(x, p)
+		if ok then return r end
+		report(r)
+		return nil
+	end
+	local function run(fn)
+		if type(fn) ~= "function" then return end
+		local ok, err = pcall(fn, p)
+		if not ok then report(err) end
+	end
+	-- the button ends the mode; Escape cancels it (the same thing unless the addon tells them apart)
+	function p:End()
+		if self.ending then return end
+		self.ending = true
+		self:Hide()
+		run(def.onEnd)
+		self.ending = nil
+	end
+	function p:Cancel()
+		if self.ending then return end
+		if not def.onCancel then return self:End() end
+		self.ending = true
+		self:Hide()
+		run(def.onCancel)
+		self.ending = nil
+	end
+	local button = UI.Button(p, "", function() p:End() end, 110, "accent")
+	p.button = button
+	function p:Refresh()
+		text:SetText(tostring(value(def.text) or ""))
+		local label = tostring(value(def.button) or "Done")
+		button:SetText(label)
+		button:SetWidth(math.max(90, math.ceil(StringWidth(button.label)) + 32))
+		hint:SetText(tostring(value(def.hint) or (def.onCancel and "Esc: cancel" or ("Esc: " .. label:lower()))))
+		local th = math.ceil(text:GetStringHeight() or 14)
+		button:ClearAllPoints()
+		button:SetPoint("TOPLEFT", p, "TOPLEFT", 14, -(top + th + 10))
+		hint:ClearAllPoints()
+		hint:SetPoint("LEFT", button, "RIGHT", 12, 0)
+		hint:SetPoint("RIGHT", p, "RIGHT", -12, 0)
+		p:SetHeight(top + th + 10 + 26 + 12)
+	end
+	function p:Open()
+		self:Refresh()
+		self:Show()
+		if self.Raise then self:Raise() end
+		return self
+	end
+	function p:Close() self:Hide() end
+	p:SetScript("OnShow", function(self) self:Refresh() end)
+	p:HookScript("OnShow", function(self) UI.SettleWindow(self) end)
+	UI.CloseOnEscape(p)
+	p.eluiEscape = function(self) self:Cancel() return true end
+	return p
+end
+
+------------------------------------------------------------------------
+-- A modal cover (EverlookUI 29): a question that must be answered before anything else in a window (unsaved changes:
+-- Save / Discard / Keep editing). It covers the whole window; when the window's page is drawn inside the /edb home it
+-- covers the home instead, so nothing behind it can be clicked there either (the tabs, the list, another addon).
+--   local m = UI.Modal(owner, { onCancel = fn(m), dim = 0.6 })   owner: an app, or a frame inside one of our windows
+--   m:Open() / m:Close()     m.box: a card in the middle to put the text and buttons on (m.box:SetSize(w, h))
+--   Escape and a click outside the card run onCancel (default: nothing happens, the question stays); m:IsShown()
+------------------------------------------------------------------------
+local openModals = {}
+function UI.EscapeModal(window)
+	for i = #openModals, 1, -1 do
+		local m = openModals[i]
+		if m:IsShown() and (not window or m.over == window or topWindow(m) == topWindow(window)) then
+			m:Cancel()
+			return true -- the question took the key, answered or not
+		end
+	end
+	return false
+end
+
+function UI.Modal(owner, opts)
+	opts = opts or {}
+	local app = type(owner) == "table" and owner.sections and owner or nil
+	local T = (app and app.T) or (type(owner) == "table" and owner.GetParent and ThemeOf(owner)) or UI.Theme
+	local m = CreateFrame("Button", nil, UIParent)
+	m.eluiTheme = T
+	m:EnableMouse(true)
+	m:Hide()
+	m.shade = U.Solid(m, "BACKGROUND", 0, 0, 0, opts.dim or 0.6)
+	m.shade:SetAllPoints(m)
+	if m.EnableMouseWheel then m:EnableMouseWheel(true); m:SetScript("OnMouseWheel", function() end) end
+	local box = CreateFrame("Frame", nil, m)
+	box.eluiTheme = T
+	box:SetSize(opts.width or 340, opts.height or 130)
+	box:SetPoint("CENTER")
+	box:EnableMouse(true)
+	box.bg, box.edge = U.RoundBox(box, 6, T.surface, T.border)
+	m.box = box
+	-- what to cover right now: the window the owner sits in; for an app whose page is drawn in the home, the home
+	local function target()
+		if app then
+			if app.hostIn then return topWindow(app.hostIn) end
+			return app.window
+		end
+		return owner and topWindow(owner) or nil
+	end
+	function m:Cancel()
+		if type(opts.onCancel) == "function" then
+			local ok, err = pcall(opts.onCancel, self)
+			if not ok then report(err) end
+		end
+	end
+	function m:Open()
+		local over = target()
+		if not over then return self end
+		ClosePopup()
+		self.over = over
+		self:SetParent(over)
+		self:ClearAllPoints()
+		self:SetAllPoints(over)
+		self:SetFrameStrata(over:GetFrameStrata())
+		self:SetFrameLevel(math.min(9500, (over:GetFrameLevel() or 0) + 200))
+		self:Show()
+		for i = #openModals, 1, -1 do if openModals[i] == self then table.remove(openModals, i) end end
+		openModals[#openModals + 1] = self
+		return self
+	end
+	function m:Close() self:Hide() end
+	m:SetScript("OnHide", function(self)
+		for i = #openModals, 1, -1 do if openModals[i] == self then table.remove(openModals, i) end end
+	end)
+	m:SetScript("OnClick", function(self) self:Cancel() end)
+	return m
 end
 
 ------------------------------------------------------------------------
