@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Windows now follow your mouse when you drag them and stay exactly where you leave them.
+
 ## v0.3.2 (2026-12-06)
 
 - Fixed: an open window could sometimes stop movement and key bindings from working.
