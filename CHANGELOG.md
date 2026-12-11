@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.3 (2026-12-11)
 
 - Windows now follow your mouse when you drag them and stay exactly where you leave them.
 
